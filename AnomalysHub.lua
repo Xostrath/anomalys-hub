@@ -9125,6 +9125,7 @@ if cooldown and cooldown:IsA("RemoteEvent") then controller.Connect(cooldown.OnC
  else log("COOLDOWN_UNPARSED","type="..typeof(data)) end
 end)) end
 controller.SparklingParryState=function() return enabled==true,cooldownUntil,settings.HoldClicks==true end
+controller.SparklingParryHoldUntil=function() return enabled and clickHoldUntil or 0 end
 
 local lastHitOutActor,lastHitOutAt=nil,-math.huge
 local effects=requests and requests:FindFirstChild("Effects")
@@ -9237,6 +9238,605 @@ controller.RegisterCleanup(function()
  closed=true;stop("Unloaded")
  if held then release("unload_retry",true) end
  if healthConnection then healthConnection:Disconnect() end
+end)
+
+end)()
+;(function()
+-- Sparkling NPC Kill Aura v1.0 + M1 Speed Probe (SP-125):
+-- Rapidly attacks Enemy NPCs (non-player models in Workspace.Live carrying a numeric PowerLevel,
+-- skipping other players' Shadows and already-knocked NPCs) within radius, sweeping across all in-reach NPCs.
+-- Includes: CPS slider (4-60/s), Ignore NoAttack rapid-fire, Interleave AerialM1, Auto M2 Guard-Break,
+-- Stay + Face / Stick Behind / Walk-Chase modes, Auto Parry cooperation (SparklingParryHoldUntil),
+-- and a bounded 6-second "Test M1 Speed Limits" probe that measures real server Hits/s & HP/s and uploads to Private GitHub Log Sync.
+-- Precedents reused: SparklingNpcESP (Enemy PowerLevel check), SparklingAutoShadow (Combat equip),
+-- TouchInput.face (horizontal CFrame.lookAt), GohanHub FightLog (bounded HP-drop / hit diagnostics).
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" or controller.Profile~="Sparkling" then return end
+local players=game:GetService("Players")
+local player=players.LocalPlayer
+local input=game:GetService("UserInputService")
+local guiService=game:GetService("GuiService")
+local run=game:GetService("RunService")
+local rs=game:GetService("ReplicatedStorage")
+local http=game:GetService("HttpService")
+local okVim,vim=pcall(game.GetService,game,"VirtualInputManager")
+if not okVim then vim=nil end
+local ui=controller.UI
+local page=ui.Pages.Combat or ui.Pages.Auto
+if not page then return end
+
+local rootPath="AnomalyHub/universal/"
+local settingsPath=rootPath.."sparkling_kill_aura_settings.json"
+local logPath=rootPath.."sparkling_kill_aura_latest.txt"
+local probePath=rootPath.."sparkling_killaura_probe_latest.txt"
+
+local settings={
+ Range=20,
+ CPS=25,            -- 4..60 M1 requests per second
+ Mode="Stay",       -- "Stay" | "Stick" | "Chase"
+ IgnoreNoAttack=true,
+ InterleaveAir=false,
+ AutoM2=true,
+ PauseForParry=true,
+ AutoEquip=true,
+ StickDist=3.8,
+ Binds={},
+}
+if type(readfile)=="function" then
+ local ok,saved=pcall(function() return http:JSONDecode(readfile(settingsPath)) end)
+ if ok and type(saved)=="table" then
+  for k,v in pairs(saved) do
+   if k~="Binds" and type(v)==type(settings[k]) then settings[k]=v end
+  end
+  if type(saved.Binds)=="table" then
+   for k,v in pairs(saved.Binds) do if type(v)=="string" then settings.Binds[k]=v end end
+  end
+ end
+end
+if settings.Mode~="Stay" and settings.Mode~="Stick" and settings.Mode~="Chase" then settings.Mode="Stay" end
+local function clampInt(v,def,lo,hi)
+ if type(v)~="number" or v~=v or math.abs(v)==math.huge then return def end
+ return math.clamp(math.floor(v+.5),lo,hi)
+end
+settings.Range=clampInt(settings.Range,20,6,60)
+settings.CPS=clampInt(settings.CPS,25,4,60)
+local function saveSettings()
+ if type(writefile)~="function" then return end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+ pcall(writefile,settingsPath,http:JSONEncode(settings))
+end
+
+local CHASE_STOP_DIST=4.5
+local enabled,closed,probeRunning=false,false,false
+local currentTarget,sweepIndex=nil,0
+local nextSwing,nextEquip,nextMove,heavyReadyAt,nextSave=0,0,0,0,0
+local airFlip=false
+local statsData={Started=0,Swings=0,M2s=0,Hits=0,Kills=0,ParryPauses=0,Rubberbands=0}
+local hitTimestamps={}
+local logLines={}
+local lastStickPos=nil
+local trackedHp={} -- [model] = last hp
+
+local function log(msg)
+ if #logLines>=600 then table.remove(logLines,1) end
+ table.insert(logLines,string.format("%.2f %s",os.clock()-(statsData.Started or os.clock()),msg))
+end
+local function recentHitsPerSec(now)
+ while #hitTimestamps>0 and now-hitTimestamps[1]>3 do table.remove(hitTimestamps,1) end
+ return #hitTimestamps/3
+end
+local function saveLog(force)
+ if type(writefile)~="function" then return end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+ local body=string.format(
+  "SPARKLING NPC KILL AURA v1.0 // place=%d mode=%s range=%d cps=%d ignoreNoAttack=%s interleaveAir=%s autoM2=%s pauseForParry=%s\n"
+  .."TOTAL swings=%d m2=%d hits=%d kills=%d parryPauses=%d rubberbands=%d elapsed=%.1fs\n%s\n",
+  game.PlaceId,settings.Mode,settings.Range,settings.CPS,tostring(settings.IgnoreNoAttack),
+  tostring(settings.InterleaveAir),tostring(settings.AutoM2),tostring(settings.PauseForParry),
+  statsData.Swings,statsData.M2s,statsData.Hits,statsData.Kills,statsData.ParryPauses,statsData.Rubberbands,
+  math.max(0,os.clock()-statsData.Started),table.concat(logLines,"\n")
+ )
+ pcall(writefile,logPath,body)
+ if controller.UploadLog then controller.UploadLog(logPath,body,{Force=force==true,Kind="latest",Throttle=60}) end
+end
+
+local function finite(v) return type(v)=="number" and v==v and v>=0 and v<math.huge end
+local function hasPowerLevel(model)
+ local child=model:FindFirstChild("PowerLevel")
+ if child and (child:IsA("NumberValue") or child:IsA("IntValue")) and finite(child.Value) then return child.Value end
+ local attr=model:GetAttribute("PowerLevel")
+ if finite(attr) then return attr end
+ return nil
+end
+local function isEnemyNpc(model)
+ if not model or not model:IsA("Model") or model==player.Character then return false end
+ if players:GetPlayerFromCharacter(model) then return false end
+ local hum=model:FindFirstChildOfClass("Humanoid")
+ local root=model:FindFirstChild("HumanoidRootPart")
+ if not hum or hum.Health<=0 or not root or not root:IsA("BasePart") then return false end
+ if model:FindFirstChild("Knocked") or model:FindFirstChild("Dead") then return false end
+ if not hasPowerLevel(model) then return false end
+ if model.Name=="Shadow" then
+  local owner=model:GetAttribute("Player")
+  if owner~=nil and owner~=player.Name then return false end
+ end
+ return true
+end
+local function getOwnRoots()
+ local char=player.Character
+ if not char then return nil,nil,nil end
+ local hum=char:FindFirstChildOfClass("Humanoid")
+ local root=char:FindFirstChild("HumanoidRootPart")
+ if not hum or hum.Health<=0 or not root or not root:IsA("BasePart") then return nil,nil,nil end
+ return char,root,hum
+end
+local function getActionRemote()
+ local req=rs:FindFirstChild("Requests")
+ local act=req and req:FindFirstChild("Action")
+ if act and act:IsA("RemoteEvent") then return act end
+ return nil
+end
+local function ownActionBlocked(char)
+ for _,name in ipairs({"Knocked","Stun","Sleeping","Meditating","Grabbed","Countering","Block","Chatting"}) do
+  if char:FindFirstChild(name) then return true,name end
+ end
+ return false,nil
+end
+local function ownMoveBlocked(char,root)
+ if root.Anchored then return true end
+ for _,name in ipairs({"Knocked","Stun","Ragdoll","Grabbing","Grabbed","IsFlying","Sleeping","Meditating"}) do
+  if char:FindFirstChild(name) then return true end
+ end
+ return false
+end
+
+local function findEnemyNpcs(ownRoot,maxRange)
+ local live=workspace:FindFirstChild("Live")
+ if not live then return {} end
+ local list={}
+ for _,model in ipairs(live:GetChildren()) do
+  if isEnemyNpc(model) then
+   local other=model:FindFirstChild("HumanoidRootPart")
+   local d=(other.Position-ownRoot.Position).Magnitude
+   if d<=maxRange then
+    table.insert(list,{Model=model,Root=other,Hum=model:FindFirstChildOfClass("Humanoid"),Dist=d})
+   end
+  end
+ end
+ table.sort(list,function(a,b) return a.Dist<b.Dist end)
+ return list
+end
+
+local function ensureCombatEquipped(char,hum,now)
+ if not settings.AutoEquip then return true end
+ if char:FindFirstChild("Combat") then return true end
+ if now<nextEquip then return false end
+ nextEquip=now+1.2
+ local bp=player:FindFirstChildOfClass("Backpack")
+ local tool=bp and bp:FindFirstChild("Combat")
+ if tool and tool:IsA("Tool") then
+  pcall(function() hum:EquipTool(tool) end)
+  log("EQUIP Combat via EquipTool")
+  return char:FindFirstChild("Combat")~=nil
+ elseif vim then
+  pcall(function() vim:SendKeyEvent(true,Enum.KeyCode.One,false,game);vim:SendKeyEvent(false,Enum.KeyCode.One,false,game) end)
+  log("EQUIP Combat via key 1")
+ end
+ return false
+end
+
+-- UI Section on Combat tab (below Auto Parry & Parry Behavior & Filters)
+local auraSection=ui.Section(page,"NPC Kill Aura (Rapid M1)",426,true)
+auraSection.Frame.LayoutOrder=3
+local body=auraSection.Body
+
+local rows,binding={},nil
+local function bindButton(y,id)
+ local obj=ui.Button(body,settings.Binds[id] or "None",0,0,80,function(self)binding={Id=id,Button=self};self.Text="..." end)
+ obj.Position=UDim2.new(1,-94,0,y+2);obj.Size=UDim2.fromOffset(80,24)
+ return obj
+end
+local function optionRow(y,id,label,get,toggle)
+ local box=ui.Checkbox(body,label,"",toggle)
+ box.Position=UDim2.fromOffset(14,y);box.Size=UDim2.new(1,-118,0,28)
+ local function refresh() box.Text=label..(get() and ": ON" or ": OFF") end
+ refresh()
+ rows[id]={Toggle=toggle,Refresh=refresh,Key=bindButton(y,id)}
+ return box
+end
+
+local statusLabel
+local function setEnabled(val,reason)
+ if val==enabled then return end
+ enabled=val
+ rows.Enabled.Refresh()
+ if enabled then
+  table.clear(logLines);table.clear(hitTimestamps);table.clear(trackedHp)
+  statsData={Started=os.clock(),Swings=0,M2s=0,Hits=0,Kills=0,ParryPauses=0,Rubberbands=0}
+  currentTarget,lastStickPos,sweepIndex=nil,nil,0
+  nextSave=os.clock()+10
+  log(string.format("START mode=%s range=%d cps=%d ignoreNoAttack=%s interleaveAir=%s",
+   settings.Mode,settings.Range,settings.CPS,tostring(settings.IgnoreNoAttack),tostring(settings.InterleaveAir)))
+  if statusLabel then statusLabel.Text=string.format("Kill Aura ON (%s · %d studs · %d CPS) · scanning for Enemy NPCs...",settings.Mode,settings.Range,settings.CPS) end
+ else
+  log("STOP "..tostring(reason or "Disabled"))
+  saveLog(true)
+  currentTarget,lastStickPos=nil,nil
+  if statusLabel then statusLabel.Text="Off. "..tostring(reason or "Disabled.") end
+ end
+end
+local function toggleEnabled() setEnabled(not enabled,enabled and "Disabled." or nil) end
+local function toggleSetting(id)
+ return function()
+  settings[id]=not settings[id];saveSettings();rows[id].Refresh()
+  if enabled then log("SETTING "..id.."="..tostring(settings[id])) end
+ end
+end
+
+optionRow(0,"Enabled","Enable NPC Kill Aura",function() return enabled end,toggleEnabled)
+
+-- Reusable horizontal slider builder matching Auto Parry's exact styling
+local function makeSlider(y,minV,maxV,getV,setV,formatLabel,onRelease)
+ local lbl=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,y),Size=UDim2.new(1,-28,0,14),BackgroundTransparency=1,
+  Font=Enum.Font.Gotham,TextSize=11,TextColor3=ui.Colors.Text,TextXAlignment=Enum.TextXAlignment.Left,Text=""},body)
+ local trk=ui.Create("TextButton",{Position=UDim2.fromOffset(14,y+18),Size=UDim2.new(1,-28,0,8),BackgroundColor3=ui.Colors.Surface,
+  BorderSizePixel=0,AutoButtonColor=false,Text=""},body)
+ ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},trk)
+ ui.Create("UIStroke",{Color=ui.Colors.Stroke,Thickness=1},trk)
+ local fl=ui.Create("Frame",{Size=UDim2.fromScale(0,1),BackgroundColor3=ui.Colors.Accent,BorderSizePixel=0},trk)
+ ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},fl)
+ local function show()
+  local v=getV()
+  fl.Size=UDim2.fromScale((v-minV)/(maxV-minV),1)
+  lbl.Text=formatLabel(v)
+ end
+ show()
+ local drag=false
+ local function updateX(x)
+  local w=trk.AbsoluteSize.X;if w<=0 then return end
+  local v=math.floor(minV+math.clamp((x-trk.AbsolutePosition.X)/w,0,1)*(maxV-minV)+.5)
+  if v~=getV() then setV(v);show() end
+ end
+ controller.Connect(trk.InputBegan,function(io)
+  if io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch then drag=true;updateX(io.Position.X) end
+ end)
+ controller.Connect(input.InputChanged,function(io)
+  if drag and (io.UserInputType==Enum.UserInputType.MouseMovement or io.UserInputType==Enum.UserInputType.Touch) then updateX(io.Position.X) end
+ end)
+ controller.Connect(input.InputEnded,function(io)
+  if drag and (io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch) then
+   drag=false;saveSettings();if onRelease then onRelease(getV()) end
+  end
+ end)
+end
+
+makeSlider(34,6,60,function() return settings.Range end,function(v) settings.Range=v end,
+ function(v) return "Aura Radius: "..v.." studs (Enemy NPCs only)" end,
+ function(v) if enabled then log("SETTING Range="..v) end end)
+
+makeSlider(68,4,60,function() return settings.CPS end,function(v) settings.CPS=v end,
+ function(v) return "Attack Speed: "..v.." M1/sec (normal is ~3-4/sec)" end,
+ function(v) if enabled then log("SETTING CPS="..v) end end)
+
+-- Mode selector (Stay + Face / Stick Behind / Walk-Chase)
+ui.Create("TextLabel",{Position=UDim2.fromOffset(14,102),Size=UDim2.new(1,-28,0,14),BackgroundTransparency=1,
+ Font=Enum.Font.Gotham,TextSize=10,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Positioning Mode:"},body)
+local modeDefs={{Id="Stay",Label="Stay + Face"},{Id="Stick",Label="Stick Behind"},{Id="Chase",Label="Walk-Chase"}}
+local modeButtons={}
+local function refreshModes()
+ for _,def in ipairs(modeDefs) do
+  local b=modeButtons[def.Id]
+  if b then b.BackgroundColor3=settings.Mode==def.Id and ui.Colors.AccentSoft or ui.Colors.Surface end
+ end
+end
+for idx,def in ipairs(modeDefs) do
+ local b=ui.Button(body,def.Label,0,118,80,function()
+  settings.Mode=def.Id;saveSettings();refreshModes();lastStickPos=nil
+  if enabled then log("MODE "..def.Id) end
+ end,ui.Colors.Surface)
+ local third=1/3
+ b.Position=UDim2.new((idx-1)*third,idx==1 and 14 or 4,0,118)
+ b.Size=UDim2.new(third,idx==1 and -18 or (idx==3 and -18 or -8),0,28)
+ modeButtons[def.Id]=b
+end
+refreshModes()
+
+optionRow(154,"IgnoreNoAttack","Ignore NoAttack Lock (Rapid Fire)",function() return settings.IgnoreNoAttack end,toggleSetting("IgnoreNoAttack"))
+optionRow(184,"InterleaveAir","Interleave AerialM1 + M1",function() return settings.InterleaveAir end,toggleSetting("InterleaveAir"))
+optionRow(214,"AutoM2","Auto M2 Guard-Break (when NPC blocks)",function() return settings.AutoM2 end,toggleSetting("AutoM2"))
+optionRow(244,"PauseForParry","Pause Attacks During Auto Parry",function() return settings.PauseForParry end,toggleSetting("PauseForParry"))
+optionRow(274,"AutoEquip","Auto-Equip Combat Tool",function() return settings.AutoEquip end,toggleSetting("AutoEquip"))
+
+-- Bounded 6-second M1 Speed Limit Probe (measures REAL server Hits/s & HP/s per method and syncs to Private GitHub!)
+local probeBtn
+local function runSpeedProbe()
+ if probeRunning then return end
+ local char,ownRoot,ownHum=getOwnRoots()
+ if not char then statusLabel.Text="Probe: character not ready.";return end
+ local act=getActionRemote()
+ if not act then statusLabel.Text="Probe: Requests.Action remote not found.";return end
+ local enemies=findEnemyNpcs(ownRoot,15)
+ if #enemies==0 then statusLabel.Text="Probe: stand within 15 studs of 1 Enemy NPC first, then click Test M1 Speed Limits.";return end
+ local t=enemies[1]
+ local wasEnabled=enabled
+ if wasEnabled then setEnabled(false,"Paused for M1 Speed Probe.") end
+ probeRunning=true
+ if probeBtn then probeBtn.Text="Testing M1 Speed Limits (~6s)..." end
+
+ task.spawn(function()
+  local lines={
+   "SPARKLING KILL AURA M1 SPEED PROBE v1 // place="..game.PlaceId.." target="..t.Model.Name
+    ..string.format(" startDist=%.1f startHP=%.1f/%.1f",t.Dist,t.Hum.Health,t.Hum.MaxHealth),
+  }
+  -- Read-only network ownership check on nearby Enemy NPCs (zero physics modification!)
+  local netCheck=env.isnetworkowner or isnetworkowner
+  if type(netCheck)=="function" then
+   local okO,owned=pcall(netCheck,t.Root)
+   table.insert(lines,"NET_OWNER isnetworkowner(targetRoot)="..tostring(okO and owned or "err:"..tostring(owned)))
+  else
+   table.insert(lines,"NET_OWNER isnetworkowner=unavailable")
+  end
+  ensureCombatEquipped(char,ownHum,os.clock())
+  task.wait(.2)
+
+  local probeHitOuts,probeBlunts=0,0
+  local eff=rs:FindFirstChild("Requests") and rs.Requests:FindFirstChild("Effects")
+  local effConn
+  if eff and eff:IsA("RemoteEvent") then
+   effConn=eff.OnClientEvent:Connect(function(kind,model,msg)
+    if model==char and msg=="HitOut" then probeHitOuts+=1
+    elseif model==t.Model and (msg=="Blunt" or msg=="BlockEffect") then probeBlunts+=1 end
+   end)
+  end
+
+  local phases={
+   {Name="1_baseline_3.5cps_respectNoAttack",Rate=3.5,Burst=1,IgnoreNA=false,Air=false},
+   {Name="2_rapid_20cps_ignoreNoAttack",Rate=20,Burst=1,IgnoreNA=true,Air=false},
+   {Name="3_burst_60cps_3perTick",Rate=20,Burst=3,IgnoreNA=true,Air=false},
+   {Name="4_interleave_M1_AerialM1_30cps",Rate=30,Burst=1,IgnoreNA=true,Air=true},
+  }
+  local summary={}
+  for _,ph in ipairs(phases) do
+   if closed or not t.Model.Parent or t.Hum.Health<=0 or not player.Character then
+    table.insert(lines,"PHASE "..ph.Name.." aborted=target_dead_or_unloaded")
+    break
+   end
+   probeHitOuts,probeBlunts=0,0
+   local hpStart=t.Hum.Health
+   local sent=0
+   local t0=os.clock()
+   local step=1/ph.Rate
+   local flip=false
+   while os.clock()-t0<1.25 and t.Model.Parent and t.Hum.Health>0 do
+    local c2,r2=getOwnRoots()
+    if not c2 then break end
+    local delta=(t.Root.Position-r2.Position)
+    local look=delta.Magnitude>.05 and delta.Unit or r2.CFrame.LookVector
+    if not ownMoveBlocked(c2,r2) then
+     local flat=delta*Vector3.new(1,0,1)
+     if flat.Magnitude>.4 then r2.CFrame=CFrame.lookAt(r2.Position,r2.Position+flat) end
+    end
+    if ph.IgnoreNA or not c2:FindFirstChild("NoAttack") then
+     for _=1,ph.Burst do
+      sent+=1
+      if ph.Air and flip then
+       pcall(function() act:FireServer("AerialM1") end)
+      else
+       pcall(function() act:FireServer("MouseButton1",false,look) end)
+      end
+      flip=not flip
+     end
+    end
+    task.wait(step)
+   end
+   task.wait(.25) -- let final server hits replicate
+   local hpLost=math.max(0,hpStart-t.Hum.Health)
+   local elapsed=math.max(.1,os.clock()-t0-.25)
+   local line=string.format("PHASE %s sent=%d hitOuts=%d targetBlunts=%d hpLost=%.1f hitsPerSec=%.2f distEnd=%.1f",
+    ph.Name,sent,probeHitOuts,probeBlunts,hpLost,probeBlunts/elapsed,(t.Root.Position-ownRoot.Position).Magnitude)
+   table.insert(lines,line)
+   table.insert(summary,string.format("%s: %d blunts (%.0f HP)",ph.Name:sub(1,10),probeBlunts,hpLost))
+   statusLabel.Text="Probe running... "..line
+   task.wait(.45)
+  end
+  if effConn then effConn:Disconnect() end
+
+  local report=table.concat(lines,"\n").."\n"
+  if type(writefile)=="function" then
+   if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+   pcall(writefile,probePath,report)
+  end
+  if controller.UploadLog then controller.UploadLog(probePath,report,{Force=true,Manual=true,Kind="latest"}) end
+  statusLabel.Text="Probe done (uploaded to private repo): "..table.concat(summary," | ")
+  if probeBtn then probeBtn.Text="Test M1 Speed Limits (6s, auto-syncs)" end
+  probeRunning=false
+ end)
+end
+
+probeBtn=ui.Button(body,"Test M1 Speed Limits (6s, auto-syncs)",14,310,180,runSpeedProbe,ui.Colors.AccentSoft)
+probeBtn.Position=UDim2.fromOffset(14,310);probeBtn.Size=UDim2.new(1,-28,0,28)
+
+statusLabel=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,344),Size=UDim2.new(1,-28,0,74),BackgroundTransparency=1,
+ Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
+ Text="Off. Stand within 15 studs of an Enemy NPC and click 'Test M1 Speed Limits' to measure the server's true max M1 rate + network ownership, or enable Kill Aura to rapid-M1 all Enemy NPCs in radius."},body)
+
+-- Keybinds
+controller.Connect(input.InputBegan,function(obj,processed)
+ if closed or obj.UserInputType~=Enum.UserInputType.Keyboard then return end
+ if binding then
+  local t=binding;binding=nil
+  local k=obj.KeyCode
+  settings.Binds[t.Id]=(k~=Enum.KeyCode.Escape and k~=Enum.KeyCode.Backspace) and k.Name or nil
+  t.Button.Text=settings.Binds[t.Id] or "None";saveSettings()
+  return
+ end
+ if processed or input:GetFocusedTextBox() then return end
+ for id,row in pairs(rows) do
+  if settings.Binds[id]==obj.KeyCode.Name then row.Toggle() end
+ end
+end)
+
+-- Track Heavy cooldown from CooldownNT + real hit confirmation on any in-range Enemy NPC
+local reqFolder=rs:FindFirstChild("Requests")
+local cdRemote=reqFolder and reqFolder:FindFirstChild("CooldownNT")
+if cdRemote and cdRemote:IsA("RemoteEvent") then
+ controller.Connect(cdRemote.OnClientEvent,function(data)
+  if type(data)=="table" and data.name=="Heavy" and type(data.duration)=="number" and data.duration>=0 and data.duration<=30 then
+   heavyReadyAt=os.clock()+data.duration+.15
+  end
+ end)
+end
+local effRemote=reqFolder and reqFolder:FindFirstChild("Effects")
+if effRemote and effRemote:IsA("RemoteEvent") then
+ controller.Connect(effRemote.OnClientEvent,function(kind,model,msg)
+  if not enabled or not model or model==player.Character then return end
+  if (msg=="Blunt" or msg=="GUARD BREAK!") and trackedHp[model]~=nil then
+   statsData.Hits+=1
+   table.insert(hitTimestamps,os.clock())
+  end
+ end)
+end
+
+-- Main Kill Aura Heartbeat loop
+controller.Connect(run.Heartbeat,function()
+ if closed or not enabled or probeRunning then return end
+ local now=os.clock()
+ if now>=nextSave then nextSave=now+15;saveLog(false) end
+ if input:GetFocusedTextBox() or guiService.MenuIsOpen then return end
+
+ local char,ownRoot,ownHum=getOwnRoots()
+ if not char then return end
+
+ -- Track downed NPCs from our tracked set
+ for m in pairs(trackedHp) do
+  local thum=m.Parent and m:FindFirstChildOfClass("Humanoid")
+  if not m.Parent or not thum or thum.Health<=0 or m:FindFirstChild("Knocked") then
+   statsData.Kills+=1
+   log("DOWNED "..m.Name.." kills="..statsData.Kills)
+   trackedHp[m]=nil
+   if currentTarget==m then currentTarget=nil;lastStickPos=nil end
+  end
+ end
+
+ local enemies=findEnemyNpcs(ownRoot,settings.Range)
+ for _,e in ipairs(enemies) do trackedHp[e.Model]=e.Hum.Health end
+
+ if #enemies==0 then
+  currentTarget=nil;lastStickPos=nil
+  statusLabel.Text=string.format("Kill Aura ON (%s · %d studs · %d CPS) · No Enemy NPCs in range\nSwings: %d · Hits: %d (%.1f/s) · Downed: %d",
+   settings.Mode,settings.Range,settings.CPS,statsData.Swings,statsData.Hits,recentHitsPerSec(now),statsData.Kills)
+  return
+ end
+
+ local primary=enemies[1]
+ if primary.Model~=currentTarget then
+  currentTarget=primary.Model;lastStickPos=nil
+  log(string.format("TARGET %s dist=%.1f hp=%.0f countInRadius=%d",primary.Model.Name,primary.Dist,primary.Hum.Health,#enemies))
+ end
+
+ -- Multi-target sweep: collect all Enemy NPCs inside melee reach to cycle aim across
+ local meleeLimit=(settings.Mode=="Stay") and math.min(settings.Range,11) or 10
+ local inReach={}
+ for _,e in ipairs(enemies) do
+  if e.Dist<=meleeLimit or settings.Mode=="Stick" then table.insert(inReach,e) end
+ end
+ local aimTarget=primary
+ if #inReach>1 then
+  sweepIndex=(sweepIndex%#inReach)+1
+  aimTarget=inReach[sweepIndex]
+ end
+
+ -- Positioning
+ local moveBlocked=ownMoveBlocked(char,ownRoot)
+ if not moveBlocked then
+  local flatDelta=(aimTarget.Root.Position-ownRoot.Position)*Vector3.new(1,0,1)
+  if settings.Mode=="Stay" then
+   if flatDelta.Magnitude>.4 then
+    ownRoot.CFrame=CFrame.lookAt(ownRoot.Position,ownRoot.Position+flatDelta)
+   end
+  elseif settings.Mode=="Stick" then
+   if lastStickPos and (ownRoot.Position-lastStickPos).Magnitude>14 then
+    statsData.Rubberbands+=1
+    log(string.format("RUBBERBAND delta=%.1f total=%d",(ownRoot.Position-lastStickPos).Magnitude,statsData.Rubberbands))
+   end
+   local tLook=primary.Root.CFrame.LookVector*Vector3.new(1,0,1)
+   if tLook.Magnitude<.05 then tLook=Vector3.new(0,0,-1) else tLook=tLook.Unit end
+   local behindPos=primary.Root.Position-tLook*settings.StickDist
+   ownRoot.CFrame=CFrame.lookAt(behindPos,primary.Root.Position)
+   pcall(function() ownRoot.AssemblyLinearVelocity=Vector3.zero;ownRoot.AssemblyAngularVelocity=Vector3.zero end)
+   lastStickPos=behindPos
+   primary.Dist=(primary.Root.Position-ownRoot.Position).Magnitude
+   aimTarget=primary
+  elseif settings.Mode=="Chase" then
+   if primary.Dist>CHASE_STOP_DIST and now>=nextMove then
+    nextMove=now+.15
+    pcall(function() ownHum:MoveTo(primary.Root.Position) end)
+   end
+   if primary.Dist<=10 and flatDelta.Magnitude>.4 then
+    ownRoot.CFrame=CFrame.lookAt(ownRoot.Position,ownRoot.Position+flatDelta)
+   end
+  end
+ end
+
+ statusLabel.Text=string.format("Target: %s (%.1f studs · %.0f/%.0f HP · %d in radius) · %s @ %d CPS\nSwings: %d · Actual Hits: %d (%.1f/s) · M2s: %d · Downed: %d · Parry pauses: %d",
+  primary.Model.Name,primary.Dist,primary.Hum.Health,primary.Hum.MaxHealth,#enemies,settings.Mode,settings.CPS,
+  statsData.Swings,statsData.Hits,recentHitsPerSec(now),statsData.M2s,statsData.Kills,statsData.ParryPauses)
+
+ -- Attack eligibility
+ if aimTarget.Dist>meleeLimit and settings.Mode~="Stick" then return end
+ if ownActionBlocked(char) then return end
+
+ -- Cooperate with Auto Parry v19.1
+ if settings.PauseForParry and controller.SparklingParryHoldUntil then
+  local holdUntil=controller.SparklingParryHoldUntil()
+  if type(holdUntil)=="number" and now<holdUntil then
+   statsData.ParryPauses+=1
+   return
+  end
+ end
+
+ if not ensureCombatEquipped(char,ownHum,now) then return end
+ if now<nextSwing then return end
+ if not settings.IgnoreNoAttack and char:FindFirstChild("NoAttack") then return end
+
+ local act=getActionRemote()
+ local dir=aimTarget.Root.Position-ownRoot.Position
+ local lookVec=dir.Magnitude>.05 and dir.Unit or ownRoot.CFrame.LookVector
+
+ -- Auto M2 Guard-Break if target is blocking
+ if settings.AutoM2 and aimTarget.Model:FindFirstChild("Block") and now>=heavyReadyAt and act then
+  nextSwing=now+.25
+  heavyReadyAt=now+8.2
+  statsData.M2s+=1
+  log("M2_GUARDBREAK target="..aimTarget.Model.Name..string.format(" dist=%.1f",aimTarget.Dist))
+  pcall(function() act:FireServer("MouseButton2",nil,lookVec) end)
+  return
+ end
+
+ nextSwing=now+(1/settings.CPS)
+ statsData.Swings+=1
+ if act then
+  local airborne=ownHum.FloorMaterial==Enum.Material.Air and not ownRoot:FindFirstChild("AirCombo")
+  if airborne or (settings.InterleaveAir and airFlip) then
+   pcall(function() act:FireServer("AerialM1") end)
+  else
+   local lunge=(settings.Mode~="Stick") and aimTarget.Dist>4.5
+   pcall(function() act:FireServer("MouseButton1",lunge,lookVec) end)
+  end
+  airFlip=not airFlip
+ elseif vim then
+  pcall(function()
+   vim:SendMouseButtonEvent(400,400,0,true,game,0)
+   vim:SendMouseButtonEvent(400,400,0,false,game,0)
+  end)
+ end
+end)
+
+controller.Connect(player.OnTeleport,function() setEnabled(false,"Teleporting.") end)
+controller.RegisterCleanup(function()
+ closed=true
+ setEnabled(false,"Unloaded.")
 end)
 
 end)()

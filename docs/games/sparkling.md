@@ -3271,3 +3271,26 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only for v19.1** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261128_232330` and SHA-256 verified). **v19.1 untested live.**
 
 **Next step:** re-execute the loader (Volt locally or public loader on PC 2), run a longer PvE + PvP fight on v19.1, and inspect the auto-synced v8.1 log to confirm zero `rs_*` victim whiffs and measure PvE + PvP counter rates.
+
+## SP-125 — Sparkling NPC Kill Aura v1.0 (Rapid M1) + M1 Speed Limits Probe (2026-11-28)
+
+**User:** requested an NPC Kill Aura focused on rapidly killing any Enemy NPC within radius with M1s beyond normal speed, with positioning mode selector (`Stay + Face`, `Stick Behind`, `Walk-Chase`), M1 + auto M2 guard-break cooperating with Auto Parry, targeting all Enemy NPCs.
+
+**Source findings (inspected local `Input.lua`, `TouchInput.lua`, `remote_fingerprint_10771972206.txt`):**
+- Sparkling has no client-fired `Hit(target)` / `Damage(npc)` remote; all melee inputs go through `ReplicatedStorage.Requests.Action:FireServer(...)` (`"MouseButton1", heldW, lookVector`, `"AerialM1"`, `"MouseButton2", dir, lookVector`).
+- Client-side `Input.lua` gates ground M1 with `not NoAttack and not Stun` (chaining on `LightAttack`), while server-side M1 debounce / rate-limit enforcement and NPC `isnetworkowner` status are **unknown / unverified live**.
+
+**Implemented / compile-only — Combat tab → NPC Kill Aura (Rapid M1) v1.0:**
+- **Targeting:** Enemy NPCs in `Workspace.Live` carrying a numeric `PowerLevel` (reusing `SparklingNpcESP`'s rule), skipping players, other players' `Shadow` (`@Player ~= player.Name`), and `Knocked`/`Dead` NPCs. Sweeps aim across all in-reach Enemy NPCs when multiple are nearby.
+- **Controls (persisted in `sparkling_kill_aura_settings.json`; active toggle starts OFF on reload):**
+  - `Enable NPC Kill Aura` (with keybind), `Aura Radius` slider (`6–60` studs, default `20`), `Attack Speed` slider (`4–60` CPS, default `25`).
+  - Positioning modes: **Stay + Face** (default; horizontal `CFrame.lookAt` only, reusing `TouchInput.face` guards), **Stick Behind** (`CFrame` 3.8 studs behind target with rubberband detection), **Walk-Chase** (`Humanoid:MoveTo`).
+  - Toggles: `Ignore NoAttack Lock (Rapid Fire)`, `Interleave AerialM1 + M1`, `Auto M2 Guard-Break` (fires `MouseButton2` when target has `Block` child, tracking `CooldownNT` `Heavy`), `Pause Attacks During Auto Parry` (reads new `controller.SparklingParryHoldUntil()`), `Auto-Equip Combat Tool` (`EquipTool` + key `1` fallback).
+- **Live M1 Speed Limits Probe (`Test M1 Speed Limits (6s, auto-syncs)` button):**
+  - Bounded 4-phase test against the nearest Enemy NPC within 15 studs: (1) 3.5 CPS baseline respecting `NoAttack`, (2) 20 CPS ignoring `NoAttack`, (3) 60 CPS burst (3/tick), (4) 30 CPS `MouseButton1` + `AerialM1` interleave, plus a read-only `isnetworkowner(targetRoot)` check.
+  - Records actual `HitOut`s, target `Blunt`/`BlockEffect` counts, and real NPC HP lost per phase into `sparkling_killaura_probe_latest.txt` and auto-uploads via Private GitHub Log Sync.
+- **Bounded Kill Aura log:** writes `sparkling_kill_aura_latest.txt` (reusing GohanHub `FightLog` pattern) and auto-uploads to Private GitHub Log Sync.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on standalone module, public `AnomalysHub.lua`, and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261128_233314` and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader, stand within 15 studs of an Enemy NPC, and click **Test M1 Speed Limits (6s, auto-syncs)** so we can read the synced `sparkling_killaura_probe_latest.txt` in `Xostrath/anomalys-hub-logs` and see whether rapid/burst/interleaved M1s beat normal speed on the server (and whether `isnetworkowner` is true).

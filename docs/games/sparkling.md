@@ -3362,3 +3362,23 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified).
 
 **Next step:** re-execute loader to see the clean Recorders tab. If the user wants a free CEXP estimate between Varrik checks, an approximate tracker (~2.3 CEXP per non-Shadow hit from SP-055, anchored to the last Varrik reading) is possible, but exact CEXP can only come from Varrik.
+
+## SP-130 — Auto Shadow v2.10: fix parry-only stalls (direct aimed M1, 10.5-stud reach, instant post-HoldClicks retry) (2026-11-29)
+
+**User:** "auto shadow is still just parrying sometimes without attacking".
+
+**Evidence (Verified from synced `sparkling_auto_shadow_1795943149.txt` / `latest` and source inspection of v2.9):**
+- Between `t=2317.7` and `t=2334.2` (16.5 s while focused), `punchesAfterParry` climbed `35 → 41 → 46` (11 parries) while **`punches` stayed frozen at `140`** and PL stayed flat (`236,566`). As soon as focus changed at `2334.2`, punches resumed (`140 → 148 → 169 → 185`).
+- **Three causes found in v2.9 code:**
+  1. **6-stud punch reach (`distance <= REACH + 1` where `REACH = 5`):** Shadow fights/parries at 6.5–9 studs while `Countering`/`NoAttack` slows `WalkSpeed`, keeping distance outside 6 studs so zero punches fired while Auto Parry kept parrying up to 14 studs.
+  2. **Mouse `click()` blocked by UI & lacked lunge/aim:** `VirtualInputManager:SendMouseButtonEvent` returned `nil` whenever the hub covered the click point, sent `heldW=false` (no forward M1 lunge), and aimed at the camera instead of the Shadow.
+  3. **`HoldClicks` collision wasted 0.30 s:** when a punch fell inside Auto Parry's `HoldClicks` window, it was dropped and Auto Shadow still waited a full 0.30 s instead of retrying immediately after `HoldClicks` expired.
+
+**Implemented / compile-only — Auto Shadow v2.10:**
+- **Direct aimed M1 (`punchShadow`):** calls `Requests.Action:FireServer("MouseButton1", distance > 4.5, (target - root.Position).Unit)` (mouse `click()` fallback if remote missing). Never blocked by the hub UI, aims directly at the Shadow, passes `heldW=true` beyond 4.5 studs to trigger the game's forward M1 lunge, and still passes through the shared `Action` hook so Auto Parry's `HoldClicks` protects parries.
+- **Expanded punch reach (`PUNCH_REACH = 10.5` studs, up from `6`)** and tighter `MoveTo` cadence (`0.15 s` whenever `distance > 3.5`).
+- **Instant post-`HoldClicks` retry:** reads `controller.SparklingParryHoldUntil()`; if currently held, schedules `state.NextClick = holdUntil + 0.01` so the punch fires on the very next frame after the parry hold ends. Punch cadence tightened from `0.30 s` to `0.24 s`.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_021055`, SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader and run Auto Shadow v2.10 + Auto Parry v19.1 for 2–3 minutes; check the synced `sparkling_auto_shadow_latest.txt` to verify punches keep rising steadily even while focused and parrying.

@@ -4416,7 +4416,7 @@ local ui=controller.UI
 local page=ui.Pages.Auto
 if not page then return end
 
-local SEARCH,REACH,INJURY_LIMIT,HEALED_AT=400,5,90,2
+local SEARCH,REACH,PUNCH_REACH,INJURY_LIMIT,HEALED_AT=400,5,10.5,90,2
 -- Rest phase limits: bed search radius (studs), heal-progress check (s), clicks per bed, beds tried, whole rest (s).
 local BED_SEARCH,HEAL_CHECK,BED_USES,BEDS_TRIED,REST_CAP=1000,15,3,2,1800
 -- Fatigue (%): rest at FATIGUE_LIMIT, rested at FATIGUE_OK. Sleeping (N) must lower fatigue or injuries within SLEEP_CHECK s.
@@ -4443,7 +4443,7 @@ end
 local function save()
  if type(writefile)~="function" then return end
  if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
- local body="SPARKLING AUTO SHADOW FARM v2.9 // key and mouse input (bed: mouse, then fireclickdetector)\nENTER/GONE = Shadow appeared/vanished, PRESS J = entering the Inner World,"
+ local body="SPARKLING AUTO SHADOW FARM v2.10 // direct aimed M1 + bed rest (bed: mouse, then fireclickdetector)\nENTER/GONE = Shadow appeared/vanished, PRESS J = entering the Inner World,"
   .." SHADOW = the Shadow's fields (looking for an owner tag), POWER = your PowerLevel, PAUSE = chat/menu open, FOCUS = Roblox window focus.\n"
   .."REST = rest phase (injury or fatigue): SLEEP = pressing N, BED scan/path/use, NEARBY = closest clickables when no bed matched, BEDSTATE = sit/anchor/position,"
   .." HEAL = worst injury and fatigue while resting, WAITBED = waiting for you to lie in a bed (your clicks/prompts and what was learned),"
@@ -4463,7 +4463,7 @@ local section=ui.Section(page,"Auto Farm",136,true)
 section.Frame.LayoutOrder=-60
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,32),Size=UDim2.new(1,-28,0,68),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
- Text="Off. Enters the Inner World with J, walks to your Shadow and punches (M1). At 90% injury or 80% fatigue it sleeps (N) or rests in the nearest bed, then farms again (no bed found: lie in one yourself and it learns it). Turn Auto Parry on for defense; Parry-First Punches holds punches while a counter may be needed. Needs Meditation Type."},section.Body)
+ Text="Off. v2.10: enters Inner World (J), stays on your Shadow and attacks continuously (direct aimed M1, 10.5-stud reach, instant post-parry punch, never blocked by the hub UI). Rests at 90% injury or 80% fatigue."},section.Body)
 local button
 
 local function release(item)
@@ -4503,6 +4503,19 @@ local function click()
  local ok=pcall(function()vim:SendMouseButtonEvent(x,y,0,true,game,0)end)
  if ok then table.insert(state.Held,{Mouse=true,X=x,Y=y,At=os.clock()+.05});state.LastInput={At=os.clock(),What=string.format("click (%d,%d)",x,y)}end
  return ok
+end
+local function punchShadow(root,target,distance)
+ local rs=game:GetService("ReplicatedStorage")
+ local req=rs:FindFirstChild("Requests")
+ local act=req and req:FindFirstChild("Action")
+ if act and act:IsA("RemoteEvent") then
+  local dir=target-root.Position
+  local look=dir.Magnitude>.05 and dir.Unit or root.CFrame.LookVector
+  local ok=pcall(function() act:FireServer("MouseButton1",distance>4.5,look) end)
+  if ok then state.LastInput={At=os.clock(),What="action MouseButton1"} end
+  return ok
+ end
+ return click()
 end
 local function endRecording(reason)
  local r=recorder()
@@ -5326,26 +5339,28 @@ controller.Connect(run.Heartbeat,function()
  describe(shadow)
  local target=shadow.HumanoidRootPart.Position
  local enemy=shadow:FindFirstChildOfClass("Humanoid")
- if distance>REACH-1 and now>=state.NextMove then state.NextMove=now+.25;humanoid:MoveTo(target)end
+ if distance>3.5 and now>=state.NextMove then state.NextMove=now+.15;humanoid:MoveTo(target)end
  if distance<=12 then
   local flat=Vector3.new(target.X,root.Position.Y,target.Z)
   if (flat-root.Position).Magnitude>.5 then root.CFrame=CFrame.lookAt(root.Position,flat)end
  end
  if parryPressed(now) then
-  state.NextClick=math.min(state.NextClick,now+AFTER_PARRY);state.AfterParry=(state.AfterParry or 0)+1
+  local holdUntil=controller.SparklingParryHoldUntil and controller.SparklingParryHoldUntil() or 0
+  state.NextClick=math.min(state.NextClick,math.max(now+AFTER_PARRY,holdUntil+.01))
+  state.AfterParry=(state.AfterParry or 0)+1
  end
- if distance<=REACH+1 and now>=state.NextClick and (not enemy or enemy.Health>0) then
-  state.NextClick=now+.3
-  local ok=click()
-  if ok==nil then status.Text="The hub covers the screen; hide it (Right Alt) so punches reach the game.";return end
-  if not ok then stop("Mouse input failed.");return end
-  state.Clicks+=1
-  if not state.Focused then state.UnfocusedClicks+=1 end
-  -- First few punches: camera and mouse directions, to match against the M1 request's direction argument in the parry log.
-  if state.Aims<5 and state.Focused then
-   state.Aims+=1
-   local mouse=player:GetMouse()
-   log("AIM camera="..tostring(workspace.CurrentCamera.CFrame.LookVector).." mouse="..tostring(mouse.UnitRay.Direction).." toShadow="..tostring((target-root.Position).Unit))
+ if distance<=PUNCH_REACH and (not enemy or enemy.Health>0) then
+  local holdUntil=controller.SparklingParryHoldUntil and controller.SparklingParryHoldUntil() or 0
+  if now<holdUntil then
+   -- Retry immediately the frame after Auto Parry's Hold Punches expires instead of wasting 0.24 s!
+   if state.NextClick<holdUntil+.01 then state.NextClick=holdUntil+.01 end
+  elseif now>=state.NextClick then
+   state.NextClick=now+.24
+   local ok=punchShadow(root,target,distance)
+   if ok==nil then status.Text="The hub covers the screen; hide it (Right Alt) so punches reach the game.";return end
+   if not ok then stop("Punch input failed.");return end
+   state.Clicks+=1
+   if not state.Focused then state.UnfocusedClicks+=1 end
   end
  end
  status.Text=string.format("Fighting your Shadow (%.0f studs)%s. Entries: %d · kicked out: %d · punches: %d · rests: %d · power %s",

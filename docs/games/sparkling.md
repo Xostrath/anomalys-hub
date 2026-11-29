@@ -3294,3 +3294,24 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on standalone module, public `AnomalysHub.lua`, and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261128_233314` and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader, stand within 15 studs of an Enemy NPC, and click **Test M1 Speed Limits (6s, auto-syncs)** so we can read the synced `sparkling_killaura_probe_latest.txt` in `Xostrath/anomalys-hub-logs` and see whether rapid/burst/interleaved M1s beat normal speed on the server (and whether `isnetworkowner` is true).
+
+## SP-126 — M1 Speed Limits Probe: server enforces M1 cooldown and locks NPC network ownership (2026-11-29)
+
+**Evidence (Live-verified from private-repo synced `sparkling_killaura_probe_latest.txt`, place `110405289082842`, target `Thug8`, startDist 10.7 studs, startHP 53.4/53.4):**
+- **NPC network ownership:** `isnetworkowner(targetRoot)` returned **`false`** (`ok=true, owned=false`, formatted as `err:false` by the boolean ternary). The server locks Enemy NPC physics ownership, ruling out a client-side physics/void instant-kill aura on tested overworld NPCs.
+- **M1 speed phases (1.25 s each):**
+  - `1_baseline_3.5cps_respectNoAttack`: `sent=5`, `hitOuts=4`, `targetBlunts=0` (`distEnd=10.7` — outside melee reach).
+  - `2_rapid_20cps_ignoreNoAttack`: `sent=23`, `hitOuts=2`, `targetBlunts=1` (`distEnd=8.0`).
+  - `3_burst_60cps_3perTick`: `sent=69`, `hitOuts=3`, `targetBlunts=3` (`2.32 hits/s`, `distEnd=9.2`).
+  - `4_interleave_M1_AerialM1_30cps`: `sent=33`, `hitOuts=2`, `targetBlunts=0` (`distEnd=13.5`).
+- **Corroborating live Kill Aura / combat logs:** `sparkling_kill_aura_latest.txt` at 60 CPS (`ignoreNoAttack=true`) against Inner World `Shadow` sent 76 swings and landed 3 hits; across 119 real `HitOut` events in `1795933166`, minimum inter-hit gap was **384 ms** (p10 398 ms, median 481 ms).
+- **Note:** `Thug8` reported `hpLost=0.0` despite 3 `targetBlunts` (cause unverified: e.g. safezone/defense/block/NPC HP attribute vs Humanoid.Health).
+
+**Conclusion (Verified live negative result for rapid-M1 speed bypass and client-owned NPC voiding):**
+- Sparkling's server enforces its own M1 swing cooldown (~385 ms / ~2.5–3 hits/s ceiling); sending 20–60 CPS `MouseButton1` bursts or interleaving `AerialM1` does **not** multiply M1 speed.
+- Server locks NPC network ownership (`isnetworkowner == false`), so physics/void instant-kill does not apply.
+- **What remains viable for NPC Kill Aura:** maximizing real server-allowed DPS via clean server-paced M1s + `Stick Behind` positioning + `MouseButton2` guard-breaks + optional skill/Ki-Blast weaving + Auto Parry v19.1 cooperation.
+
+**Checks:** documentation-only update from live-verified probe; no code changes in this commit.
+
+**Next step:** ask whether the user wants to refine **NPC Kill Aura** into a max-DPS combat aura (removing the probe / useless 60 CPS spam, adding optional skill-slot weaving between M1 combos) or focus next on live **Auto Parry v19.1** PvE/PvP tuning.

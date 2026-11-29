@@ -8153,14 +8153,14 @@ controller.RegisterCleanup(function()stop("Unloaded.")end)
 
 end)()
 ;(function()
--- Combat page v19.2 / diagnostics v8.2 (SP-133):
+-- Combat page v19.3 / diagnostics v8.3 (SP-134):
 -- 1) 100% UNIFIED NPC & Player logic/data: identical catalog, range, ping formula, fast-hit rule, heavy adaptation, facing, LOS and focus.
 --    targetKind ("Player" vs "NPC") ONLY gates PvP vs PvE toggles and logs targetType.
--- 2) Direct Defend (Requests.Action:FireServer("Defend", true/false)) + instant execution inside observe() when delay <= 0:
---    removes the ~16.5 ms Input.lua task.wait() lag + ~8.3 ms Heartbeat wait (~25 ms saved on every parry).
--- 3) Expanded 56-attack calibrated catalog (added Frigid 1-4, Frigid/RightKick heavies, Aerial M1, Vital Strikes; fixed std_2 BaseSpeed=1.15)
---    + live Heavy telegraph detection (Fill=0.15 / ExplanationMark -> 405 ms Heavy) + HardHit/AerialFX auto-learning + pulse_cooldown micro-defer.
--- 4) Speed-scaled wind-ups, 360-degree facing, solid-wall-only LOS, and smart own-M1 LightAttack deferral.
+-- 2) Direct Defend (Requests.Action:FireServer("Defend", true/false)) + instant execution inside observe() when delay <= 0.
+-- 3) Expanded 57-attack calibrated catalog (added Frigid 1-5, Frigid/RightKick heavies, Aerial M1, Vital Strikes) + live Heavy telegraph
+--    detector + HardHit/AerialFX auto-learning + pulse_cooldown micro-defer.
+-- 4) Frame-0 BaseSpeed assumption (fixes +15% windup inflation before AdjustSpeed replicates), 0-ms per-frame RANGE_WAIT checks (saves
+--    20-45 ms on lunging openers), LIGHT_ATTACK_MIN_MARGIN=55ms (prevents deferring into the <40 ms Block cliff), and live Ping readout.
 -- 5) Hooks Private GitHub Log Sync (controller.UploadLog) on save/stop.
 local env=(getgenv and getgenv()) or shared
 local controller=env.__AnomalyUniversalController
@@ -8191,11 +8191,12 @@ local CATALOG={
  ['126361551838373']={Label="rogue_heavy",Windup=.415,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.035},
  ['91251993764618'] ={Label="frigid_heavy",Windup=.397,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
  ['94995897099989'] ={Label="right_kick_heavy",Windup=.405,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
- -- Frigid Style combo (live-verified PvP SP-133, speed=1.15)
+ -- Frigid Style combo (live-verified PvP SP-133/134: Frigid 1-4 @ 1.15x, Frigid 5 = 291ms @ 1.0x n=5)
  ['86285655785088'] ={Label="frigid_1",Windup=.133,BaseSpeed=1.15,Fast=true},
  ['118066576136558']={Label="frigid_2",Windup=.152,BaseSpeed=1.15},
  ['95688803360278'] ={Label="frigid_3",Windup=.135,BaseSpeed=1.15,Fast=true},
  ['105536569256086']={Label="frigid_4",Windup=.097,BaseSpeed=1.15,Fast=true},
+ ['139018754577690']={Label="frigid_5",Windup=.291,BaseSpeed=1},
  -- Shared Aerial M1 & Skills (live-verified SP-133)
  ['93988426833082'] ={Label="aerial_m1",Windup=.397,BaseSpeed=1},
  ['98676187539693'] ={Label="vital_hit",Windup=.248,BaseSpeed=1,Skill=true,AnyFacing=true},
@@ -8344,9 +8345,9 @@ local function saveLearned()
 end
 
 -- Timing constants (derived from 1,098 clean presses across 127 logs, minus Input.lua's 16.5 ms task.wait() lag).
-local TARGET_NET_LEAD=.070       -- dead-center of 94.6% counter plateau (real net lead 5..125 ms)
+local TARGET_NET_LEAD=.070       -- dead-center of 86-90% counter plateau (real net lead 40..120 ms)
 local MIN_PARRY_MARGIN=.008      -- skip only mathematically unreachable hits (< 8 ms net margin)
-local LIGHT_ATTACK_MIN_MARGIN=.032 -- defer through own LightAttack while >= 32 ms margin remains
+local LIGHT_ATTACK_MIN_MARGIN=.055 -- SP-134: only defer through own LightAttack while >= 55 ms margin remains (avoids <40 ms Block cliff)
 local POST_COUNTER_LOCKOUT=1.25  -- SP-060/063: 0.5 s counter notice enforces ~1.25 s real lockout
 
 local enabled,closed=false,false
@@ -8525,10 +8526,10 @@ end
 local function report(reason)
  if not session then return nil end
  local catalogCount=0;for _ in pairs(CATALOG) do catalogCount+=1 end
- return "SPARKLING AUTO PARRY DIAGNOSTICS v8.2 // UNIFIED v19.2\n"
+ return "SPARKLING AUTO PARRY DIAGNOSTICS v8.3 // UNIFIED v19.3\n"
   .."session="..session.Id.." place="..game.PlaceId.." universe="..game.GameId.." unix="..session.Unix.." localClock="..session.Started
   .."\nHISTORY="..session.Path
-  .."\nConfig: mode=unified_v19.2 scope=identical_npc_and_player catalogSize="..catalogCount
+  .."\nConfig: mode=unified_v19.3 scope=identical_npc_and_player catalogSize="..catalogCount
   .." range="..settings.Range.." watchRange="..math.max(34,settings.Range+12)
   .." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
   .." instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit)
@@ -8813,12 +8814,11 @@ local function executeCue(cue,now)
 
  if not reason and cue.RangeUntil then
   cue.RangeChecks+=1
-  log("RANGE_CHECK","check="..cue.RangeChecks.." remaining="..math.max(0,cue.RangeUntil-now).." "..detail)
-  if now>cue.RangeUntil or cue.RangeChecks>4 then reason="range_wait_expired"
+  if now>cue.RangeUntil then reason="range_wait_expired"
   elseif not valid then
    local near=geometryReason=="out_of_range" and threat(cue.Model,cue.Range+4,cue.AnyFacing)
-   if near and now<cue.RangeUntil and cue.RangeChecks<4 then
-    cue.At=math.min(now+.02,cue.RangeUntil);return "defer"
+   if near and now<cue.RangeUntil then
+    cue.At=now;return "defer"
    end
    reason=near and "range_wait_expired" or geometryReason
   else
@@ -8829,10 +8829,10 @@ local function executeCue(cue,now)
  end
  reason=reason or (not valid and geometryReason)
 
- -- Recompute windup if track.Speed changed after AnimationPlayed (Roblox replicates AdjustSpeed 1 frame late!).
+ -- Recompute windup if track.Speed changed after AnimationPlayed (wait 30 ms before scaling down so frame-0 AdjustSpeed can replicate!).
  if cue.BaseWindup and cue.Track and type(cue.Track.Speed)=="number" and cue.Track.Speed==cue.Track.Speed and cue.Track.Speed>.35 then
   local liveEff=math.clamp(cue.Track.Speed,.35,3.0)
-  if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 then
+  if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 and (liveEff>(cue.LastSpeed or 0)+.04 or now-cue.SeenAt>=.03) then
    cue.LastSpeed=liveEff
    cue.Windup=cue.BaseWindup*((cue.BaseSpeed or 1)/liveEff)
   end
@@ -8947,7 +8947,9 @@ local function observe(model,track)
  local windup,baseWindup,baseSpd,isHeavy,anyFacing,label
  if cat then
   baseWindup=cat.Windup;baseSpd=cat.BaseSpeed or 1
-  local effSpd=math.clamp(spd,.35,3.0)
+  -- SP-134: Roblox replicates AdjustSpeed 1 frame after AnimationPlayed; at frame 0 (phase<=0.02, spd==1), assume BaseSpeed so windup isn't inflated +15%.
+  local assumedSpd=(baseSpd>1.02 and phase<=.02 and math.abs(spd-1)<.02) and baseSpd or spd
+  local effSpd=math.clamp(assumedSpd,.35,3.0)
   windup=baseWindup*(baseSpd/effSpd)
   if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/effSpd) end
   isHeavy=cat.Heavy==true
@@ -9021,8 +9023,8 @@ local function observe(model,track)
  if #pending>=10 then skip("queue_full",detail);return end
 
  local cue={
-  Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,BaseWindup=baseWindup,BaseSpeed=baseSpd,LastSpeed=math.clamp(spd,.35,3.0),
-  At=rangeWait and now+.02 or now+delay,DueAt=now+delay,SeenAt=now,
+  Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,BaseWindup=baseWindup,BaseSpeed=baseSpd,LastSpeed=math.clamp((cat and baseSpd>1.02 and phase<=.02 and math.abs(spd-1)<.02) and baseSpd or spd,.35,3.0),
+  At=rangeWait and now or now+delay,DueAt=now+delay,SeenAt=now,
   Expires=now+math.max(.28,delay+.12,isHeavy and .48 or 0),
   Deferrals=0,RangeUntil=rangeWait and now+.08 or nil,RangeChecks=0,
   Range=range,Heavy=isHeavy,AnyFacing=anyFacing,Universal=universal,
@@ -9035,7 +9037,7 @@ local function observe(model,track)
   if untilAt>clickHoldUntil then clickHoldUntil,clickHoldCue=untilAt,serial;controller.SparklingHoldClicks(untilAt) end
  end
  if rangeWait then
-  log("RANGE_WAIT","windowMs=80 marginStuds=4 stepMs=20 "..detail.." "..geometry)
+  log("RANGE_WAIT","windowMs=80 marginStuds=4 stepMs=frame "..detail.." "..geometry)
   table.insert(pending,cue)
   return
  end
@@ -9361,14 +9363,14 @@ local function update(dt)
   local cue=pending[i]
   if cue.BaseWindup and not cue.RangeUntil and cue.Track and type(cue.Track.Speed)=="number" and cue.Track.Speed==cue.Track.Speed and cue.Track.Speed>.35 then
    local liveEff=math.clamp(cue.Track.Speed,.35,3.0)
-   if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 then
+   if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 and (liveEff>(cue.LastSpeed or 0)+.04 or now-cue.SeenAt>=.03) then
     cue.LastSpeed=liveEff
     cue.Windup=cue.BaseWindup*((cue.BaseSpeed or 1)/liveEff)
     local pSec=(settings.PingComp and currentPing() or 100)/1000
     local lat=settings.InstantDefend and .002 or .020
     local leadT=cue.Heavy and (heavyLead[cue.Id] or .045) or TARGET_NET_LEAD
     local newAt=cue.SeenAt+math.max(0,cue.Windup-pSec-leadT-lat+settings.TimingOffsetMs/1000)
-    if newAt<cue.At then cue.At=newAt;cue.DueAt=newAt end
+    cue.At=newAt;cue.DueAt=newAt
    end
   end
   if now>=cue.At then
@@ -9376,8 +9378,11 @@ local function update(dt)
    if res~="defer" then table.remove(pending,i) end
   end
  end
- status.Text=string.format("AUTO PARRY v19.2 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
-  settings.InstantDefend and "Instant Defend" or "Key F",attempts,observedCounters,session.PossibleParried)
+ local livePing=currentPing()
+ local pingSkips=session and session.Skips and (session.Skips.ping_too_high or 0) or 0
+ local pingTag=livePing and (livePing>=150 and string.format("Ping: %dms [HIGH · %d skipped]",math.floor(livePing+.5),pingSkips) or string.format("Ping: %dms",math.floor(livePing+.5))) or "Ping: --"
+ status.Text=string.format("AUTO PARRY v19.3 UNIFIED · %s · %s\n%d attempts · %d counters · %d opp parries",
+  settings.InstantDefend and "Instant Defend" or "Key F",pingTag,attempts,observedCounters,session.PossibleParried)
 end
 controller.Connect(run.Heartbeat,function(dt)
  local ok,err=pcall(update,dt)

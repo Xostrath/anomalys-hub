@@ -3447,3 +3447,31 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader and run another PvP + PvE test to verify Frigid M1s, Heavies, Aerial M1, and `std_2` counter rates.
+
+## SP-134 — Auto Parry v19.3: live v19.2 log review (8 sessions, 206 presses) + Frame-0 BaseSpeed fix, 55 ms LightAttack margin, per-frame RANGE_WAIT, Frigid5 & live Ping readout (2026-11-29)
+
+**User:** "check latest log, feels like it got worse" (256 ms ping server: 63 `ping_too_high` skips while reachable hits went 10 Counters / 1 Block / 0 Blunts) followed by "more ap test" (8 v19.2 sessions `1795984809`–`1795986723`, 206 presses across PvP vs `fluffunicorn2020` and PvE vs EXWolfFang / Yeti).
+
+**Evidence (Verified from 8 live v19.2 logs):**
+- **v19.2 wins confirmed live:** `std_2` **4/4 Counters** (`netLead med=70 ms`), `right_kick_heavy` **3/3 Perfect Counters** (`52 ms`), `frigid_2` **2/2 Counters** (`70 ms`), `frigid_3` **2/2 Counters**, `vital_hit` **2/2 Blocked**; PvP jumped from `60.0%` → **`72.2% Counter` (`88.9% defended`: 13 Counter, 3 Block, 2 Blunt)**.
+- **Counter vs Block cliff empirically measured across all 121 matched hits:**
+  - `[25..40 ms)` netLead: **22.2% Counter** (`4 Counter / 8 Block / 6 Blunt`)
+  - `[40..60 ms)` netLead: **89.7% Counter** (`26 Counter / 1 Block / 2 Blunt`)
+  - `[60..90 ms)` netLead: **86.4% Counter** (`38 Counter / 1 Block / 5 Blunt`)
+  - `[90..120 ms)` netLead: **85.7% Counter** (`12 Counter / 0 Block / 2 Blunt`)
+- **Four root causes of the remaining Blocks/Blunts:**
+  1. **Frame-0 `+15%` windup inflation before `AdjustSpeed(1.15)` replicates:** Roblox reports `track.Speed = 1.000` on frame 0 of `AnimationPlayed`, causing `BaseSpeed = 1.15` entries (`rogue_1`, `frigid_1`, `rogue_2`, `std_1`, `std_2`, `rogue_5`) to inflate by `+15%` (`rogue_1` `135 ms` instead of `117 ms`, `frigid_1` `153 ms` instead of `133 ms`).
+  2. **`LIGHT_ATTACK_MIN_MARGIN = 32 ms` deferred `rogue_1` straight into the `< 40 ms` Block cliff:** 10 of 11 `rogue_1` Blocks and 4 of 5 `rogue_1` Blunts pressed at `age = 20..35 ms` (`netLead = 19..35 ms`) instead of `age = 0 ms` (`51 ms` → 90% Counter).
+  3. **`RANGE_WAIT` `stepMs = 20 ms` burned 20–45 ms on lunging openers:** e.g. `frigid_1` at `14.5` studs waited `44.6 ms` across 2 checks (`netLead` dropped to `32.1 ms` → `BlockEffect`).
+  4. **`Frigid5` (`139018754577690`) hit at `290.5 ms` (`n=5`, `286..299 ms`, `speed=1.0`)**, while `AUTO_LEARNED` had mis-learned `500 ms`.
+
+**Implemented / compile-only — Auto Parry v19.3 (diagnostics v8.3):**
+- **Frame-0 BaseSpeed assumption:** on `phase <= 0.02` with `track.Speed == 1.0` for `BaseSpeed > 1.02` catalog entries, uses `BaseSpeed` immediately (and waits `30 ms` before scaling down if `track.Speed` genuinely stays `1.0`, allowing `update()` to adjust both earlier and later).
+- **`LIGHT_ATTACK_MIN_MARGIN` raised `32 ms` → `55 ms`:** prevents `own_light_attack` deferral from pushing fast attacks into the `< 40 ms` Block cliff.
+- **Per-frame `RANGE_WAIT` (`0 ms` step):** checks every `Heartbeat` within the `80 ms` window instead of sleeping `20 ms` between checks.
+- **Added `frigid_5` (`139018754577690`, `0.291 s`, `BaseSpeed=1`)** to `CATALOG` (completing all 5 Frigid M1s + Heavy).
+- **Live Ping readout & high-ping warning** on the Auto Parry status label (`Ping: 62ms` or `Ping: 256ms [HIGH · N skipped]`).
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader and run a low-ping (`< 100 ms`) PvP + PvE session to verify `rogue_1`, `frigid_1..5`, and lunging openers stay above `40 ms` netLead.

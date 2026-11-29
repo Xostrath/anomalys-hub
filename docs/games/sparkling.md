@@ -3190,3 +3190,17 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 - At the ~115 ms ping of the recorded PvP fights the margin is negative, so they would still be skipped there.
 - Player-combo animations (sets B/C/D, with their speed checks) now apply to NPCs as well. Config shows `playerComboOnNpcs=true`.
 - **Checks:** edited in the public `AnomalysHub.lua` only, by reading the code. **Not compiled**, no live run. Not in the source tree or private build.
+## SP-122 — Auto Shadow v2.9: Parry-First Punches removed; punches right after each parry (2026-11-28, Claude)
+
+**User:** "revert the shadow change, it basically just parries and almost always does nothing, just make it so RIGHT after parries it attackes, it should basically always be attacking". User report after playing v2.8 (SP-119); no log came with it.
+
+**Changed / untested live — Auto Shadow v2.9:**
+- **Removed:** SP-119's Parry-First Punches, along with its checkbox and the `sparkling_shadow_parry_first.txt` setting (now ignored). Punches go out every 0.3 s again whenever the Shadow is in reach, as in v2.7.
+- **Punch after a parry:** when a Counter cooldown notice arrives, the next punch moves up to 0.17 s after it. The notice is `CooldownNT`, the server's answer to a press, read through `controller.SparklingParryState()`. 0.17 s clears Hold Punches' 150 ms after-press hold.
+- **Logs:** `POWER` lines log `punchesAfterParry=` instead of `parryFirst= punchesWaited=`.
+- **Unchanged:**
+  - Auto Parry v18.8–v18.10, including Hold Punches. It is on by default and holds clicks only from a mapped cue to 150 ms after the press.
+  - SP-119's evidence that your own M1 within ~0.9 s of a press lowers the counter rate still stands. The user chose constant attacking over it.
+- **Checks:** edited in the public `AnomalysHub.lua` (the same way as SP-119–121), which compiles. No live run. Not in the source tree or private build.
+
+**Next step:** in a Shadow fight, compare punches per minute and power gain with v2.8, and see whether `punchesAfterParry` rises with counters.

@@ -3953,7 +3953,7 @@ end)()
 -- v2.5 (SP-112, user): gets up with SleepUI's get-up button, pressed up to four times ("sometimes you have to press get up twice"),
 -- then walks at least 15 studs from the bed before pressing J.
 -- v2.6 (SP-113, user): equips the Combat tool (key 1, EquipTool fallback) whenever it isn't out.
--- v2.8 (SP-119): parry-first punches (see PUNCH_CLEAR).
+-- v2.8 (SP-119): parry-first punches. Removed in v2.9 (SP-122): punches every 0.3 s plus one right after each parry (see AFTER_PARRY).
 -- v2.7 (SP-114, user: "its not moving from the bed"): up = no Sleeping, not anchored, WalkSpeed back; bed clicks/Space/N only while still
 -- locked; injury rests ignore fatigue and end once injuries hold at 10% or less for 10 s.
 local env=(getgenv and getgenv()) or shared
@@ -3999,7 +3999,7 @@ end
 local function save()
  if type(writefile)~="function" then return end
  if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
- local body="SPARKLING AUTO SHADOW FARM v2.8 // key and mouse input (bed: mouse, then fireclickdetector)\nENTER/GONE = Shadow appeared/vanished, PRESS J = entering the Inner World,"
+ local body="SPARKLING AUTO SHADOW FARM v2.9 // key and mouse input (bed: mouse, then fireclickdetector)\nENTER/GONE = Shadow appeared/vanished, PRESS J = entering the Inner World,"
   .." SHADOW = the Shadow's fields (looking for an owner tag), POWER = your PowerLevel, PAUSE = chat/menu open, FOCUS = Roblox window focus.\n"
   .."REST = rest phase (injury or fatigue): SLEEP = pressing N, BED scan/path/use, NEARBY = closest clickables when no bed matched, BEDSTATE = sit/anchor/position,"
   .." HEAL = worst injury and fatigue while resting, WAITBED = waiting for you to lie in a bed (your clicks/prompts and what was learned),"
@@ -4721,45 +4721,26 @@ local function toggle()
  state.Enabled=true;state.Lines={};state.Character=character;state.Entries=0;state.Kicks=0;state.Clicks=0;state.Tries=0;state.JRounds=0
  state.UnfocusedClicks=0;state.UnfocusedJ=0;state.Aims=0;state.Rests=0;state.Deaths=0;state.RestErrors=0;state.Resting=false;state.Walking=false
  state.InWorld=false;state.MissingSince=nil;state.NextJ=0;state.NextMove=0;state.NextClick=0;state.NextPower=0;state.NextSave=0;state.Paused=false
- state.Respawning=false;state.AliveSince=nil;state.StartedAt=os.clock();state.LastInput=nil;state.NextRest=0;state.EquipTries=0;state.NextEquip=0
+ state.Respawning=false;state.AliveSince=nil;state.StartedAt=os.clock();state.LastInput=nil;state.NextRest=0;state.EquipTries=0;state.NextEquip=0;state.AfterParry=0;state.ParryReadyAt=nil
  table.clear(state.Seen)
  button.Text="Auto Shadow Farm: ON";status.Text="On."
  log("START power="..tostring(power(character)).." focused="..tostring(state.Focused).." fatigue="..tostring(fatigueOf(character)))
 end
 button=ui.Checkbox(section.Body,"Auto Shadow Farm","Auto Shadow Farm: OFF",toggle)
 button.Position=UDim2.fromOffset(14,0)
--- v2.8 (SP-119) parry-first punches, on by default. Shadow light parries countered 58% with your own M1 in the 0.9 s before the
--- press against 89% without (1,204 presses, 25 recordings), and after a counter the Shadow's next swing started 1.23 s later at the
--- earliest (795 counters). So while Auto Parry is on, punches go out only while its counter is at least 0.9 s from usable: ~0.35 s
--- after a counter, ~4 s after a failed press. If the counter sits ready for 6 s (the Shadow isn't attacking), punching resumes
--- until the next counter or failure. Fewer punches per minute is the cost.
-local PUNCH_CLEAR,PARRY_IDLE=.9,6
-local parryFirstPath="AnomalyHub/universal/sparkling_shadow_parry_first.txt"
-state.ParryFirst=true
-if type(readfile)=="function"then local ok,value=pcall(readfile,parryFirstPath);if ok and value=="off" then state.ParryFirst=false end end
-local parryFirstBox
-parryFirstBox=ui.Checkbox(section.Body,"Parry-First Punches","Parry-First Punches: "..(state.ParryFirst and "ON" or "OFF"),function()
- state.ParryFirst=not state.ParryFirst
- parryFirstBox.Text="Parry-First Punches: "..(state.ParryFirst and "ON" or "OFF")
- if type(writefile)=="function"then
-  if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
-  pcall(writefile,parryFirstPath,state.ParryFirst and "on" or "off")
- end
- log("SETTING parryFirst="..tostring(state.ParryFirst))
-end)
-parryFirstBox.Position=UDim2.fromOffset(14,102)
--- nil = punch now; otherwise the reason the punch waits.
-local function punchWait(now)
- if not state.ParryFirst then return nil end
+-- v2.9 (SP-122, user: "it basically just parries and almost always does nothing, just make it so RIGHT after parries it attacks, it
+-- should basically always be attacking"): v2.8's Parry-First Punches is removed, so punches go out every 0.3 s again (as v2.7).
+-- Each Counter cooldown notice (the server's answer to a press, so Auto Parry's counter-usable time moves later) brings the next
+-- punch forward to 0.17 s after it, past Hold Punches' 150 ms after-press hold.
+local AFTER_PARRY=.17
+local function parryPressed(now)
  local get=controller.SparklingParryState
- if type(get)~="function" then return nil end
+ if type(get)~="function" then return false end
  local ok,on,readyAt=pcall(get)
- if not ok or not on or type(readyAt)~="number" then return nil end
- local left=readyAt-now
- if left>0 then state.ParryBusyAt=now end
- if left>=PUNCH_CLEAR then return nil end
- if now-(state.ParryBusyAt or -math.huge)>=PARRY_IDLE then return nil end
- return left>0 and string.format("counter back in %.1f s",left) or "counter ready"
+ if not ok or not on or type(readyAt)~="number" then return false end
+ local last=state.ParryReadyAt
+ state.ParryReadyAt=readyAt
+ return last~=nil and readyAt>last+.05 and readyAt>now
 end
 
 local function beginRest(character,humanoid,root,limb,worst,tired)
@@ -4861,7 +4842,7 @@ controller.Connect(run.Heartbeat,function()
  if now>=state.NextPower then
   state.NextPower=now+10
   local left,right=character:FindFirstChild("LeftArmInj"),character:FindFirstChild("RightArmInj")
-  log("POWER "..tostring(power(character)).." focused="..tostring(state.Focused).." punches="..state.Clicks.." parryFirst="..tostring(state.ParryFirst).." punchesWaited="..(state.ParryWaits or 0).." unfocusedPunches="..state.UnfocusedClicks
+  log("POWER "..tostring(power(character)).." focused="..tostring(state.Focused).." punches="..state.Clicks.." punchesAfterParry="..(state.AfterParry or 0).." unfocusedPunches="..state.UnfocusedClicks
    .." arms="..tostring(left and tonumber(left.Value) and math.floor(left.Value) or "?").."/"..tostring(right and tonumber(right.Value) and math.floor(right.Value) or "?")
    .." worstInjury="..tostring(worst and math.floor(worst) or "?").." "..tostring(limb)..string.format(" fatigue=%.2f",tired))
  end
@@ -4901,14 +4882,11 @@ controller.Connect(run.Heartbeat,function()
   local flat=Vector3.new(target.X,root.Position.Y,target.Z)
   if (flat-root.Position).Magnitude>.5 then root.CFrame=CFrame.lookAt(root.Position,flat)end
  end
- local waiting=distance<=REACH+1 and now>=state.NextClick and punchWait(now)
- if waiting then
-  -- Re-check every frame-ish so the short window after a counter isn't missed; count skipped punches at the normal 0.3 s pace.
-  state.NextClick=now+.03;state.WaitNote=waiting
-  if now>=(state.NextWaitCount or 0) then state.NextWaitCount=now+.3;state.ParryWaits=(state.ParryWaits or 0)+1 end
+ if parryPressed(now) then
+  state.NextClick=math.min(state.NextClick,now+AFTER_PARRY);state.AfterParry=(state.AfterParry or 0)+1
  end
- if not waiting and distance<=REACH+1 and now>=state.NextClick and (not enemy or enemy.Health>0) then
-  state.NextClick=now+.3;state.WaitNote=nil
+ if distance<=REACH+1 and now>=state.NextClick and (not enemy or enemy.Health>0) then
+  state.NextClick=now+.3
   local ok=click()
   if ok==nil then status.Text="The hub covers the screen; hide it (Right Alt) so punches reach the game.";return end
   if not ok then stop("Mouse input failed.");return end
@@ -4922,7 +4900,7 @@ controller.Connect(run.Heartbeat,function()
   end
  end
  status.Text=string.format("Fighting your Shadow (%.0f studs)%s. Entries: %d · kicked out: %d · punches: %d · rests: %d · power %s",
-  distance,state.WaitNote and " · holding punches, "..state.WaitNote or "",state.Entries,state.Kicks,state.Clicks,state.Rests,tostring(power(character) and math.floor(power(character)) or "?"))
+  distance,"",state.Entries,state.Kicks,state.Clicks,state.Rests,tostring(power(character) and math.floor(power(character)) or "?"))
 end)
 -- Tabbed out (SP-035): the farm keeps going; focus changes are logged to check whether key/mouse input still reaches the game.
 controller.Connect(input.WindowFocusReleased,function()state.Focused=false;if state.Enabled then log("FOCUS lost");save()end end)

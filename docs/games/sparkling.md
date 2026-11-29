@@ -3346,3 +3346,19 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_014110`, SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader, click **Recorders → SPARKLING CEXP FINDER → Probe CEXP (TitleData)**, and inspect `sparkling_cexp_probe_latest.txt` in `Xostrath/anomalys-hub-logs`. If `TitleData` exposes Combat EXP progress, wire it straight into Visuals and Dashboard SESSION STATS.
+
+## SP-129 — CEXP TitleData probe confirms no client CEXP leak; Recorders tab cleared of obsolete discovery cards (2026-11-29)
+
+**Evidence (Live-verified from private-repo synced `sparkling_cexp_probe_latest.txt`, place `110405289082842`, unix `1795941880`):**
+- **`Requests.TitleData:InvokeServer()`** returned all 36 titles as `{name, buffs, howTo, owned, equipped}` booleans/strings only — **zero numeric progress values** (`Combat Prodigy` = `owned=false`, `Battle Hardened` = `owned=false`).
+- **`Requests.FetchData:InvokeServer()`** returned 58 keys — no `CombatEXP`/`CEXP` key exists.
+- **Client scripts inspected (read-only decompile):** `PlayerGui.Inventory.TitleMenu` (13.9 KB), `CharacterInfo`, `Stats`, `NewTalents`, `NEWUI.KiMenu.Code.TalentCards/Check/Inventory`, and `NEWUI.HudData/HudCore` — none reads or queries numeric `CombatEXP`.
+- **Verdict (Verified live negative result for client-side CEXP reading):** `CombatEXP` stays strictly server-side in `ServerStorage.DataFolder[player.Name].CombatEXP`; Varrik's dialogue (`Requests.Dialogue`, 5,000 Zeni) remains the only server endpoint that sends exact numeric CEXP to the client.
+
+**Changed (compile only):**
+- Cleared out the **Recorders** tab at the user's request by hiding the 9 completed one-off discovery/debug cards (`SPARKLING ESP DATA`, `SPARKLING PROFILE SCAN`, `SPARKLING CEXP FINDER`, `SPARKLING FORMS SCAN`, `SPARKLING FATIGUE & INJURY DATA`, `SPARKLING POWER LEVEL TRACE v2`, `SPARKLING JOB RECORDER`, `SPARKLING SPECTATE RECORDER`, `SPARKLING SLEEP RECORDER`), while keeping all underlying features intact (Player ESP, Visuals, Varrik CEXP listener, Auto Shadow's background `SparklingSleepRecorder`).
+- **Recorders** now displays only the 3 active cards: **PRIVATE GITHUB LOG SYNC**, **SPARKLING PARRY DIAGNOSTICS**, and **SPARKLING COMBAT RECORDER**.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified).
+
+**Next step:** re-execute loader to see the clean Recorders tab. If the user wants a free CEXP estimate between Varrik checks, an approximate tracker (~2.3 CEXP per non-Shadow hit from SP-055, anchored to the last Varrik reading) is possible, but exact CEXP can only come from Varrik.

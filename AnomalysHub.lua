@@ -2541,7 +2541,7 @@ espY=ui.Slider(espSection.Body,espY+8,100,10000,50,function()return math.floor(s
  function(value)return "Max distance: "..value.." studs"end)
 espSection.SetHeight(espY+4)
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING ESP DATA","Capture visible race and power fields to verify player labels. No requests are sent.",200)
-card.LayoutOrder=30
+card.LayoutOrder=30;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,70),BackgroundTransparency=1,
  Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
  Text="Power uses live Character.PowerLevel. Race uses explicit Race strings only; missing or conflicting data stays unavailable."},card)
@@ -3418,7 +3418,7 @@ local function matches(text)
  return nil
 end
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING PROFILE SCAN","Profile Scan: replicated data and your open stats menu. Hidden Value Scan: client memory tables, guide text and data remote names, for CEXP, form mastery and other hidden values. No requests are sent.",200)
-card.LayoutOrder=31
+card.LayoutOrder=31;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,70),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Ready. Output: sparkling_profile_scan_latest.txt"},card)
 local busy=false
@@ -3666,7 +3666,7 @@ ui.FitColumn(ui.Button(card,"Hidden Value Scan",0,0,180,hiddenScan,colors.Accent
 -- combat recorder's shared hooks (never sends anything itself), and new on-screen / NPC / chat text that holds a number.
 local finder={Active=false}
 local finderCard=ui.Card(ui.Pages.Recorders,"SPARKLING CEXP FINDER","Start, talk to Varrik (and the Title Master), then Stop. Records what the server sends back so CEXP can be read automatically. Sends nothing.",186)
-finderCard.LayoutOrder=32
+finderCard.LayoutOrder=32;finderCard.Visible=false
 local finderStatus=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,56),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Ready. Output: sparkling_cexp_capture_latest.txt"},finderCard)
 local function sample(item,depth)
@@ -3919,7 +3919,7 @@ controller.RegisterCleanup(function()stopFinder("Unloaded.")end)
 -- FormMastery1-5 but no unlocked-forms key; the guide says a Talent Card Reset removes FSSJ, so TalentCards, tools, SlotData and the
 -- game's own Forms Mastery panel are all dumped. One snapshot, local file only, sends nothing.
 local formsCard=ui.Card(ui.Pages.Recorders,"SPARKLING FORMS SCAN","Scan: one snapshot of your profile data, tools and attributes. Watch: press it, turn on False SSJ and fight in it; it logs what changes for 3 minutes, to find where its mastery is kept. Local files only.",170)
-formsCard.LayoutOrder=32
+formsCard.LayoutOrder=32;formsCard.Visible=false
 local formsStatus=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,40),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Ready. Output: sparkling_forms_scan_latest.txt"},formsCard)
 local formsBusy=false
@@ -5379,7 +5379,7 @@ if not ui.Pages.Recorders then return end
 
 local path="AnomalyHub/universal/sparkling_body_status_latest.txt"
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING FATIGUE & INJURY DATA","Take a few hits first so a limb shows injury, then capture. Briefly sets your fatigue and injury values to 0 on your screen only to see if the server puts them back. Sends no requests.",210)
-card.LayoutOrder=35
+card.LayoutOrder=35;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,80),BackgroundTransparency=1,
  Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
  Text="Takes about 4 seconds. Run it once healthy and once with red limbs if you can."},card)
@@ -5564,7 +5564,7 @@ assert(updated and updated:IsA("RemoteEvent"),"DataUpdated event unavailable")
 local module={Active=false,Connections={},Destroyed=false}
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING POWER LEVEL TRACE v2",
  "Records PL with combat inputs, hit/parry cues and nearby health changes. Start baseline, mark combat, fight normally, then mark recovery and Stop + Save. Max 10 minutes.",250)
-card.LayoutOrder=-20
+card.LayoutOrder=-20;card.Visible=false
 local label=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,158),Size=UDim2.new(1,-28,0,80),
  BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=11,TextWrapped=true,
  TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="READY — click Start baseline."},card)
@@ -5956,7 +5956,7 @@ local MAX_LINES,MAX_SECONDS=20000,600
 local NOISY={StopDash=true,Effects=true,Cooldown=true,CooldownNT=true}
 local rec={Active=false}
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING JOB RECORDER","Start, take a job from its NPC and do a few tasks normally, then Stop. Records what the game shows and sends so an Auto Job can be built. Sends nothing.",196)
-card.LayoutOrder=33
+card.LayoutOrder=33;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,66),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
  Text="Ready. Turn Auto Parry off first (it shares the request hooks). Up to 10 minutes. Output: sparkling_job_latest.txt"},card)
@@ -7409,7 +7409,7 @@ end
 
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING SPECTATE RECORDER",
  "Start, then: open the player list, hover and click a few names, and spectate someone from General > Spectate for ~20 s (orbit, zoom, stop). Then Stop. Local file only; sends nothing.",210)
-card.LayoutOrder=37
+card.LayoutOrder=37;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,80),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Off. Saves sparkling_spectate_record_latest.txt (stops itself after 3 minutes)."},card)
 local button
@@ -7773,7 +7773,7 @@ local INJURIES={"HeadInj","TorsoInj","LeftArmInj","RightArmInj","LeftLegInj","Ri
 local WORDS={"sleep","bed","rest","heal","fatigue","wake","tired","injur","pod","hospital","nap","energy","get up","getup"}
 local rec={Active=false}
 local card=ui.Card(ui.Pages.Recorders,"SPARKLING SLEEP RECORDER","Start, then sleep (N) or lie in a bed, wait until you're healed and get up, then Stop. Auto Shadow also runs it during every rest. Sends nothing.",196)
-card.LayoutOrder=36
+card.LayoutOrder=36;card.Visible=false
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,66),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
  Text="Ready. Up to 30 minutes. Your own requests are recorded only on manual recordings with Auto Parry off. Output: sparkling_sleep_latest.txt"},card)

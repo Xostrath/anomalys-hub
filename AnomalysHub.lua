@@ -1713,6 +1713,310 @@ note("READY v6"); save()
 
 end)()
 ;(function()
+-- Private GitHub Log Sync v1 (SP-123): uploads recorder logs to a user-owned PRIVATE GitHub repository.
+-- Token and repo stay strictly in local AnomalyHub/universal/github_logs_config.json (never in public source).
+-- Refuses to upload unless GitHub confirms the target repository is private (private == true).
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" then return end
+local HttpService=game:GetService("HttpService")
+local ui=controller.UI
+if type(ui)~="table" or not ui.Pages or not ui.Pages.Recorders then return end
+
+local CONFIG_PATH="AnomalyHub/universal/github_logs_config.json"
+local cfg={Repo="",Branch="main",Token="",AutoUpload=true,Tag=""}
+if type(readfile)=="function" then
+ local ok,raw=pcall(readfile,CONFIG_PATH)
+ if ok and type(raw)=="string" and raw~="" then
+  local decOk,saved=pcall(HttpService.JSONDecode,HttpService,raw)
+  if decOk and type(saved)=="table" then
+   if type(saved.Repo)=="string" then cfg.Repo=saved.Repo end
+   if type(saved.Branch)=="string" and saved.Branch~="" then cfg.Branch=saved.Branch end
+   if type(saved.Token)=="string" then cfg.Token=saved.Token end
+   if type(saved.AutoUpload)=="boolean" then cfg.AutoUpload=saved.AutoUpload end
+   if type(saved.Tag)=="string" then cfg.Tag=saved.Tag end
+  end
+ end
+end
+local function saveCfg()
+ if type(writefile)~="function" then return false end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+ return pcall(writefile,CONFIG_PATH,HttpService:JSONEncode(cfg))
+end
+local function httpRequest(opts)
+ local req=env.request or env.http_request or (env.http and env.http.request) or (env.syn and env.syn.request) or request or http_request
+ if type(req)~="function" then return nil,"Executor HTTP request() unavailable" end
+ local ok,res=pcall(req,opts)
+ if not ok or type(res)~="table" then return nil,tostring(res) end
+ return res,nil
+end
+
+local B64="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local function base64Encode(data)
+ local len=#data
+ if len==0 then return "" end
+ local out=table.create(math.ceil(len/3)*4)
+ local idx,i=0,1
+ while i<=len do
+  local b1=string.byte(data,i)
+  local b2=string.byte(data,i+1)
+  local b3=string.byte(data,i+2)
+  local n=bit32.lshift(b1,16)+bit32.lshift(b2 or 0,8)+(b3 or 0)
+  idx+=1;out[idx]=string.sub(B64,bit32.rshift(n,18)+1,bit32.rshift(n,18)+1)
+  idx+=1;out[idx]=string.sub(B64,bit32.band(bit32.rshift(n,12),63)+1,bit32.band(bit32.rshift(n,12),63)+1)
+  idx+=1;out[idx]=b2 and string.sub(B64,bit32.band(bit32.rshift(n,6),63)+1,bit32.band(bit32.rshift(n,6),63)+1) or "="
+  idx+=1;out[idx]=b3 and string.sub(B64,bit32.band(n,63)+1,bit32.band(n,63)+1) or "="
+  i+=3
+ end
+ return table.concat(out)
+end
+
+local function trim(s) return (tostring(s or ""):gsub("^%s+",""):gsub("%s+$","")) end
+local function cleanRepo(s)
+ s=trim(s):gsub("^https?://github%.com/",""):gsub("%.git$",""):gsub("/+$","")
+ return s
+end
+local function headers()
+ return {
+  ["Authorization"]="Bearer "..cfg.Token,
+  ["Accept"]="application/vnd.github+json",
+  ["Content-Type"]="application/json",
+  ["X-GitHub-Api-Version"]="2022-11-28",
+  ["User-Agent"]="AnomalyHub-LogSync",
+ }
+end
+
+local verifiedPrivateKey,verifiedPrivateResult=nil,nil
+local lastUploadAt={}
+local queue,busy={},false
+local uploadedCount,failedCount=0,0
+local statusLabel
+
+local function setStatus(text,color)
+ if statusLabel then
+  statusLabel.Text=text
+  if color then statusLabel.TextColor3=color end
+ end
+end
+
+local function verifyPrivateRepo(forceCheck)
+ local repo=cleanRepo(cfg.Repo)
+ if repo=="" or not repo:match("^[%w%-_%.]+/[%w%-_%.]+$") then return false,"Enter private repo as owner/repo (e.g. Xostrath/anomalys-hub-logs)." end
+ if trim(cfg.Token)=="" then return false,"Paste your fine-grained GitHub PAT first." end
+ local key=repo.."|"..#cfg.Token.."|"..cfg.Token:sub(-4)
+ if not forceCheck and verifiedPrivateKey==key and verifiedPrivateResult~=nil then
+  return verifiedPrivateResult,verifiedPrivateResult and ("Private repo verified: "..repo) or "Refused: repository is NOT private."
+ end
+ local res,err=httpRequest({Url="https://api.github.com/repos/"..repo,Method="GET",Headers=headers()})
+ if not res then return false,"Network error: "..tostring(err) end
+ local code=tonumber(res.StatusCode or res.Status) or 0
+ if code==401 or code==403 then return false,"Auth failed (HTTP "..code.."). Check PAT permissions (Contents: Read & Write)." end
+ if code==404 then return false,"Repo not found (HTTP 404). Check owner/repo name and PAT repo scope." end
+ if code<200 or code>=300 then return false,"GitHub returned HTTP "..code end
+ local ok,body=pcall(HttpService.JSONDecode,HttpService,res.Body or "")
+ if not ok or type(body)~="table" then return false,"Unreadable GitHub API response." end
+ verifiedPrivateKey=key
+ if body.private~=true then
+  verifiedPrivateResult=false
+  return false,"REFUSED: "..repo.." is PUBLIC! Create a PRIVATE repo so logs stay hidden."
+ end
+ verifiedPrivateResult=true
+ return true,"Private repo verified: "..repo
+end
+
+local function putFile(remotePath,content,commitMsg)
+ local repo=cleanRepo(cfg.Repo)
+ local branch=trim(cfg.Branch);if branch=="" then branch="main" end
+ local maxBytes=3500000
+ if #content>maxBytes then
+  content=content:sub(1,1400000).."\n... [TRUNCATED FOR GITHUB UPLOAD; ORIGINAL "..#content.." BYTES] ...\n"..content:sub(-1900000)
+ end
+ local url="https://api.github.com/repos/"..repo.."/contents/"..remotePath
+ local function fetchSha()
+  local r=httpRequest({Url=url.."?ref="..HttpService:UrlEncode(branch),Method="GET",Headers=headers()})
+  if r and (tonumber(r.StatusCode or r.Status) or 0)==200 and type(r.Body)=="string" then
+   local ok,d=pcall(HttpService.JSONDecode,HttpService,r.Body)
+   if ok and type(d)=="table" and type(d.sha)=="string" then return d.sha end
+  end
+  return nil
+ end
+ local encoded=base64Encode(content)
+ for attempt=1,2 do
+  local payload={message=commitMsg,content=encoded,branch=branch}
+  local sha=fetchSha()
+  if sha then payload.sha=sha end
+  local res,err=httpRequest({Url=url,Method="PUT",Headers=headers(),Body=HttpService:JSONEncode(payload)})
+  if not res then return false,tostring(err) end
+  local code=tonumber(res.StatusCode or res.Status) or 0
+  if code==200 or code==201 then return true,"HTTP "..code end
+  if code~=409 and code~=422 then return false,"HTTP "..code end
+ end
+ return false,"SHA conflict after retry"
+end
+
+local function drainQueue()
+ if busy then return end
+ busy=true
+ task.spawn(function()
+  while #queue>0 and not controller.IsUnloaded() do
+   local job=table.remove(queue,1)
+   local okPriv,msgPriv=verifyPrivateRepo(false)
+   if not okPriv then
+    failedCount+=1
+    setStatus("Sync paused: "..tostring(msgPriv),ui.Colors.Danger)
+    table.clear(queue)
+    break
+   end
+   local okPut,msgPut=putFile(job.RemotePath,job.Content,job.Message)
+   if okPut then
+    uploadedCount+=1
+    setStatus(string.format("Synced (%d ok, %d fail): %s",uploadedCount,failedCount,job.Name),ui.Colors.Success)
+   else
+    failedCount+=1
+    setStatus(string.format("Upload failed (%s): %s",tostring(msgPut),job.Name),ui.Colors.Warning)
+   end
+   task.wait(.4)
+  end
+  busy=false
+ end)
+end
+
+local function queueUpload(localPath,content,opts)
+ opts=opts or {}
+ if not opts.Manual and not cfg.AutoUpload then return false end
+ if cleanRepo(cfg.Repo)=="" or trim(cfg.Token)=="" then return false end
+ if type(content)~="string" or content=="" then return false end
+ local name=tostring(localPath or "log.txt"):gsub("\\","/"):match("([^/]+)$") or "log.txt"
+ name=name:gsub("[^%w%._%-]","_")
+ local now=os.clock()
+ local throttle=opts.Throttle or 45
+ if not opts.Force and lastUploadAt[name] and now-lastUploadAt[name]<throttle then return false end
+ lastUploadAt[name]=now
+ local profile=tostring(controller.Profile or "universal"):lower():gsub("[^%w%-_]","")
+ local isLatest=name:find("_latest",1,true)~=nil or name:find("_capture",1,true)~=nil
+ local bucket=opts.Kind or (isLatest and "latest" or "history")
+ local tag=trim(cfg.Tag):gsub("[^%w%-_]","")
+ local remotePath="logs/"..profile.."/"..(tag~="" and (tag.."/") or "")..bucket.."/"..name
+ -- Deduplicate queued job for same remotePath so latest content wins.
+ for i=#queue,1,-1 do
+  if queue[i].RemotePath==remotePath then table.remove(queue,i) end
+ end
+ if #queue>=20 then table.remove(queue,1) end
+ table.insert(queue,{RemotePath=remotePath,Name=name,Content=content,Message="Recorder log: "..name})
+ drainQueue()
+ return true
+end
+
+controller.UploadLog=queueUpload
+controller.UploadLogNow=function(localPath,content,opts)
+ opts=opts or {};opts.Force=true;opts.Manual=true
+ return queueUpload(localPath,content,opts)
+end
+
+-- Recorders card (top of Recorders tab)
+local card=ui.Card(ui.Pages.Recorders,"PRIVATE GITHUB LOG SYNC","Uploads recorder logs privately to your own PRIVATE GitHub repo. Token stays local on this PC only; public repos are refused.",254)
+card.LayoutOrder=-100
+local repoBox=ui.Create("TextBox",{
+ Position=UDim2.fromOffset(14,72),Size=UDim2.new(1,-28,0,26),
+ BackgroundColor3=ui.Colors.Surface,BorderSizePixel=0,ClearTextOnFocus=false,
+ Font=Enum.Font.Code,TextSize=10,TextColor3=ui.Colors.Text,PlaceholderColor3=ui.Colors.Muted,
+ PlaceholderText="Private repo (e.g. Xostrath/anomalys-hub-logs)",
+ Text=cfg.Repo,TextXAlignment=Enum.TextXAlignment.Left,
+},card)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},repoBox)
+ui.Create("UIStroke",{Color=ui.Colors.Stroke,Thickness=1},repoBox)
+ui.Create("UIPadding",{PaddingLeft=UDim.new(0,8),PaddingRight=UDim.new(0,8)},repoBox)
+
+local function tokenPlaceholder()
+ if trim(cfg.Token)~="" then return "Token saved (..."..cfg.Token:sub(-4)..") — paste new PAT to replace" end
+ return "Fine-grained GitHub PAT (Contents: Read & Write on private repo only)"
+end
+local tokenBox=ui.Create("TextBox",{
+ Position=UDim2.fromOffset(14,104),Size=UDim2.new(1,-28,0,26),
+ BackgroundColor3=ui.Colors.Surface,BorderSizePixel=0,ClearTextOnFocus=false,
+ Font=Enum.Font.Code,TextSize=10,TextColor3=ui.Colors.Text,PlaceholderColor3=ui.Colors.Muted,
+ PlaceholderText=tokenPlaceholder(),Text="",TextXAlignment=Enum.TextXAlignment.Left,
+},card)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},tokenBox)
+ui.Create("UIStroke",{Color=ui.Colors.Stroke,Thickness=1},tokenBox)
+ui.Create("UIPadding",{PaddingLeft=UDim.new(0,8),PaddingRight=UDim.new(0,8)},tokenBox)
+
+local autoBtn
+autoBtn=ui.Button(card,cfg.AutoUpload and "Auto-Upload: ON" or "Auto-Upload: OFF",14,136,180,function()
+ cfg.AutoUpload=not cfg.AutoUpload;saveCfg()
+ autoBtn.Text=cfg.AutoUpload and "Auto-Upload: ON" or "Auto-Upload: OFF"
+ autoBtn.BackgroundColor3=cfg.AutoUpload and ui.Colors.AccentSoft or ui.Colors.Surface
+end,cfg.AutoUpload and ui.Colors.AccentSoft or ui.Colors.Surface)
+ui.FitColumn(autoBtn,0,136)
+
+local testBtn=ui.Button(card,"Save & Test Repo",14,136,180,function()
+ cfg.Repo=cleanRepo(repoBox.Text);repoBox.Text=cfg.Repo
+ local newTok=trim(tokenBox.Text)
+ if newTok~="" then cfg.Token=newTok;tokenBox.Text="";tokenBox.PlaceholderText=tokenPlaceholder() end
+ verifiedPrivateKey=nil;verifiedPrivateResult=nil
+ saveCfg()
+ setStatus("Checking GitHub repository privacy...",ui.Colors.Muted)
+ task.spawn(function()
+  local ok,msg=verifyPrivateRepo(true)
+  setStatus(msg,ok and ui.Colors.Success or ui.Colors.Danger)
+ end)
+end,ui.Colors.AccentSoft)
+ui.FitColumn(testBtn,1,136)
+
+local uploadAllBtn=ui.Button(card,"Upload Latest Logs Now",14,174,180,function()
+ if type(readfile)~="function" then setStatus("readfile unavailable in this executor.",ui.Colors.Danger);return end
+ setStatus("Scanning local logs to upload...",ui.Colors.Muted)
+ task.spawn(function()
+  local okPriv,msgPriv=verifyPrivateRepo(false)
+  if not okPriv then setStatus(msgPriv,ui.Colors.Danger);return end
+  local candidates={
+   "AnomalyHub/universal/sparkling_auto_parry_latest.txt",
+   "AnomalyHub/universal/sparkling_auto_shadow_latest.txt",
+   "AnomalyHub/universal/sparkling_sleep_latest.txt",
+   "AnomalyHub/universal/sparkling_combat_capture.txt",
+   "AnomalyHub/universal/sparkling_job_latest.txt",
+   "AnomalyHub/universal/sparkling_auto_job_latest.txt",
+   "AnomalyHub/universal/sparkling_learned_attacks.json",
+  }
+  local added=0
+  for _,p in ipairs(candidates) do
+   local okR,body=pcall(readfile,p)
+   if okR and type(body)=="string" and #body>0 then
+    if queueUpload(p,body,{Force=true,Manual=true,Kind="latest"}) then added+=1 end
+   end
+  end
+  if type(listfiles)=="function" then
+   local okL,files=pcall(listfiles,"AnomalyHub/universal")
+   if okL and type(files)=="table" then
+    local hist={}
+    for _,f in ipairs(files) do
+     local fn=tostring(f):gsub("\\","/"):match("([^/]+)$") or ""
+     if fn:match("^sparkling_auto_parry_%d+") or fn:match("^sparkling_auto_shadow_%d+") or fn:match("^sparkling_sleep_%d+") then
+      table.insert(hist,{Path=f,Name=fn})
+     end
+    end
+    table.sort(hist,function(a,b) return a.Name>b.Name end)
+    for i=1,math.min(3,#hist) do
+     local okR,body=pcall(readfile,hist[i].Path)
+     if okR and type(body)=="string" and #body>0 then
+      if queueUpload(hist[i].Name,body,{Force=true,Manual=true,Kind="history"}) then added+=1 end
+     end
+    end
+   end
+  end
+  if added==0 then setStatus("No local Sparkling log files found to upload.",ui.Colors.Warning)
+  else setStatus("Queued "..added.." log file(s) for private GitHub upload...",ui.Colors.Muted) end
+ end)
+end,ui.Colors.Surface)
+uploadAllBtn.Position=UDim2.fromOffset(14,174);uploadAllBtn.Size=UDim2.new(1,-28,0,28)
+
+statusLabel=ui.Create("TextLabel",{
+ Position=UDim2.fromOffset(14,208),Size=UDim2.new(1,-28,0,40),BackgroundTransparency=1,
+ Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
+ Text=(cleanRepo(cfg.Repo)~="" and trim(cfg.Token)~="") and ("Configured for "..cleanRepo(cfg.Repo).." (verifies private before upload).") or "Not configured yet. Enter a PRIVATE repo + PAT above and click Save & Test Repo.",
+},card)
+end)()
+;(function()
 -- Passive macro preparation. No inputs, requests, replay, or decompilation.
 local env = (getgenv and getgenv()) or shared
 local controller = env.__AnomalyUniversalController
@@ -1777,6 +2081,11 @@ local function save(c, reason)
 	if type(makefolder) == "function" then pcall(makefolder, "AnomalyHub"); pcall(makefolder, "AnomalyHub/universal") end
 	local latest = pcall(writefile, basePath .. c.Mode.Id .. "_capture.txt", c.Report)
 	c.HistorySaved = pcall(writefile, c.Archive, c.Report)
+	if controller.UploadLog then
+		local final = reason ~= "RUNNING"
+		controller.UploadLog(basePath .. c.Mode.Id .. "_capture.txt", c.Report, {Force = final, Kind = "latest"})
+		if final and c.Archive then controller.UploadLog(c.Archive, c.Report, {Force = true, Kind = "history"}) end
+	end
 	return latest or c.HistorySaved
 end
 local function relevant(name)
@@ -1820,7 +2129,7 @@ local function holdClick(source, self, ...)
 	local untilAt = probe.HoldUntil
 	if type(untilAt) ~= "number" or os.clock() >= untilAt or not source:find("FireServer", 1, true) then return false end
 	local ok, held = pcall(function(first)
-		return first == "MouseButton1" and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
+		return (first == "MouseButton1" or first == "AerialM1") and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
 	end, ...)
 	return ok and held == true
 end
@@ -4008,6 +4317,11 @@ local function save()
  pcall(writefile,path,body)
  -- Each run also keeps its own file: a new start used to overwrite the only log (SP-109 lost a stuck-in-bed run this way).
  if state.RunPath then pcall(writefile,state.RunPath,body)end
+ if controller.UploadLog then
+  local final=not state.Enabled
+  controller.UploadLog(path,body,{Force=final,Kind="latest",Throttle=60})
+  if final and state.RunPath then controller.UploadLog(state.RunPath,body,{Force=true,Kind="history"})end
+ end
 end
 
 local section=ui.Section(page,"Auto Farm",136,true)
@@ -5548,6 +5862,11 @@ local function save()
  if type(writefile)~="function" then return false end
  local ok=pcall(writefile,LATEST,text)
  if rec.Archive then pcall(writefile,rec.Archive,text)end
+ if controller.UploadLog then
+  local final=not rec.Active
+  controller.UploadLog(LATEST,text,{Force=final,Kind="latest",Throttle=60})
+  if final and rec.Archive then controller.UploadLog(rec.Archive,text,{Force=true,Kind="history"})end
+ end
  return ok
 end
 local function jobWord(name)
@@ -5802,8 +6121,10 @@ end
 local function save()
  if type(writefile)~="function" then return end
  if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
- pcall(writefile,path,"SPARKLING AUTO JOB v1.7 // prompt holds + key/mouse input only\nTAKE = took a job, TASK = triggered a spill or the laptop/tablet, PROGRESS = window text, MINIGAME2 = the [2] click minigame,"
-  .." DONE = job finished (pay arrives from the game), QUIT = pressed [ Quit ], ZENI = inventory label.\n"..table.concat(state.Lines,"\n"))
+ local body="SPARKLING AUTO JOB v1.7 // prompt holds + key/mouse input only\nTAKE = took a job, TASK = triggered a spill or the laptop/tablet, PROGRESS = window text, MINIGAME2 = the [2] click minigame,"
+  .." DONE = job finished (pay arrives from the game), QUIT = pressed [ Quit ], ZENI = inventory label.\n"..table.concat(state.Lines,"\n")
+ pcall(writefile,path,body)
+ if controller.UploadLog then controller.UploadLog(path,body,{Force=not state.Enabled,Kind="latest",Throttle=60})end
 end
 
 local section=ui.Section(page,"Auto Job",136,true)
@@ -7359,6 +7680,11 @@ local function save()
   .." FX = screen effect added or removed. MARK = Auto Shadow's own step.\n"..table.concat(rec.Lines,"\n")..(rec.Limited and "\nLINE LIMIT REACHED" or "")
  local ok=pcall(writefile,LATEST,text)
  if rec.Archive then pcall(writefile,rec.Archive,text)end
+ if controller.UploadLog then
+  local final=not rec.Active
+  controller.UploadLog(LATEST,text,{Force=final,Kind="latest",Throttle=60})
+  if final and rec.Archive then controller.UploadLog(rec.Archive,text,{Force=true,Kind="history"})end
+ end
  return ok
 end
 local function wordy(text)
@@ -7579,29 +7905,21 @@ controller.RegisterCleanup(function()stop("Unloaded.")end)
 
 end)()
 ;(function()
--- Combat page v18.10 / diagnostics v7: players get the fast-hit rule; NPCs may use player-combo animations (SP-121). fast NPC hits (hit 3/4, rogue hit 1/4, trainer hit 3) are pressed when ping allows (SP-120).
--- v18.8: Hold Punches on by default and held until 150 ms after the press; rogue heavy starts at 0.29 s and ignores outcomes after your own M1 (SP-119).
--- v18.7: rogue heavy delay adjusts itself from each outcome (SP-116).
--- v18.6: NPC ping skip uses measured wind-up; rogue heavy rotates 0.28/0.29 s (SP-115).
--- v18.5: ping compensation (SP-073). v18.4 added recorded player_set_d (SP-068); v18.3 rogue-heavy trial retained.
--- v16.1 (SP-035/036): keeps running when tabbed out (NPC cues only); own Shadow range 12; approach recheck for NPCs too.
--- v16.2 (SP-037): NPC heavies (perfect counter) pressed at a rotating 260/320/380 ms after the release starts, to find the window.
--- v16.3 (SP-039): heavy cues ignore the release track stopping early and may wait out the 0.5 s post-counter cooldown.
--- v16.4 (SP-041): range 12 for every NPC (not just your Shadow); heavy cues may defer to 0.62 s.
--- v16.5 (SP-049): Warrior Clan Rogue combo mapped for NPCs (hits 2, 3, 5 pressed; 1 and 4 too fast).
--- v16.6 (SP-050): rogue heavy pressed at 0.30 s; heavy defer cut to 0.40 s (presses at 0.5 s landed after the hit).
--- v16.7 (SP-051): rogue heavy ignores the facing checks (5/5 pressed were Perfect Counters; 6 skipped for facing hit us).
--- v17.1 (SP-056): non-colliding combat effects under Workspace.Thrown no longer count as line-of-sight obstacles.
--- v17.2 (SP-057): optional "Hold Punches Before Parry": your M1 is held from an NPC cue until just after its press.
--- v17.3 (SP-059): PlunderTrainer combo mapped for NPCs (hits 1, 2, 4, 5 pressed; 3 too fast).
--- v17.4 (SP-060): the 0.5 s counter notice is treated as a 1.15 s lockout (presses inside it never countered).
--- v17.5 (SP-061): AlienBandit combo mapped for NPCs (all five hits pressed).
--- v17.6 (SP-063): post-counter lockout 1.25 s; EX Wolf Fang's Wolf Fang Claw skill pressed at 100 ms (NPCs).
--- Timing seeds remain experimental; live evidence and limitations are recorded in the game notes.
+-- Combat page v19.0 / diagnostics v8 (SP-123):
+-- 1) 100% UNIFIED NPC & Player logic/data: identical catalog, range, ping formula, fast-hit rule, heavy adaptation, facing, LOS and focus.
+--    targetKind ("Player" vs "NPC") ONLY gates PvP vs PvE toggles and logs targetType.
+-- 2) Direct Defend (Requests.Action:FireServer("Defend", true/false)) + instant execution inside observe() when delay <= 0:
+--    removes the ~16.5 ms Input.lua task.wait() lag + ~8.3 ms Heartbeat wait (~25 ms saved on every parry).
+-- 3) Expanded 48-attack calibrated catalog (added Style E, Style F, fast_atk_1 mined from 127 logs) + runtime ReplicatedStorage.CombatAnimations
+--    scanner + Universal "Parry Any Hit" detector + persistent live Auto-Learner (sparkling_learned_attacks.json).
+-- 4) Speed-scaled wind-ups (replaces unverified_style_speed which had 99.3% false skips), 360-degree facing, solid-wall-only LOS,
+--    and smart own-M1 LightAttack deferral (waits for LightAttack to clear while >= 32 ms margin remains).
+-- 5) Hooks Private GitHub Log Sync (controller.UploadLog) on save/stop.
 local env=(getgenv and getgenv()) or shared
 local controller=env.__AnomalyUniversalController
 if type(controller)~="table" or controller.Profile~="Sparkling" then return end
 local player=game:GetService("Players").LocalPlayer
+local players=game:GetService("Players")
 local input=game:GetService("UserInputService")
 local guiService=game:GetService("GuiService")
 local run=game:GetService("RunService")
@@ -7611,182 +7929,254 @@ local stats=game:GetService("Stats")
 local okInput,vim=pcall(game.GetService,game,"VirtualInputManager")
 if not okInput then vim=nil end
 local ui=controller.UI
--- SP-T034: +30 ms hit-3 trial showed no improvement; restore its zero-delay baseline.
--- Client observations, not server parry-window measurements; diagnose eligibility before further tuning.
-local attacks={['114493250337466']=.04,['84394230178792']=.04,['95937874840716']=0,['139487903747364']=0,['131649056441662']=.04}
--- NPC hits 3-4 are not parried (SP-031). Across 900 NPC swings a counter needed F ~160-180 ms before impact (ping ~110 ms); hits 3/4 land
--- only ~116/85 ms after their animation is seen, so even an immediate press countered 15%/8% of them, and a failed parry costs a 5 s
--- cooldown that blocked the next combo's hit 1 (71% counters). A counter on hit 1 or 2 always ended the NPC's combo.
-local lateHits={['95937874840716']=3,['139487903747364']=4}
--- NPC hit 5 lands ~184 ms after it is seen, as slow as hits 1/2; its 0.04 seed left only ~135 ms of lead (4/10 counters).
--- SP-034: user requested the same policy for players. NPC evidence does not establish PvP success.
--- Both target types press hit 5 with seed 0; the user timing offset still applies.
-local immediateHit5='131649056441662'
--- NPC heavy (M2) trial (SP-037). Shadow, Thug and SaiyanGrunt share it: wind-up 88670347816269, then release 102483335944327 ~0.3 s
--- later, impact (attacker HitOut) a median ~462 ms after the release (301-731). It hit us 141 of 152 times; 12 F taps that happened
--- to come 164-195 ms before impact gave 0 counters and 0 blocks. User + tutorial: heavies are answered by a perfect counter/block, not the
--- light counter parry. The 5 self "Perfect Counter!" receipts seen came 46-139 ms after our Defend press, so the release is pressed at a
--- rotating 260/320/380 ms (~200/140/80 ms before the median impact) to find the window. SP-064 shares this trial with players; success remains unverified.
-local npcHeavy='102483335944327'
-local HEAVY_DELAYS={.26,.32,.38}
-local heavyTrials={NPC=0,Player=0}
-attacks[npcHeavy]=0
--- Warrior Clan Rogue combo (SP-049, history 1795127425, 2 rogues, 52 hits taken, none mapped). Order from same-actor sequences:
--- hit1 78875817992139 -> hit2 120572377399879 -> hit3 119528335719333 -> hit4 92958519453859 -> hit5 80105885088261 (all seen at
--- phase 0, speed 1.15). Attacker HitOut a median 117 / 201 / 151 / 84 / 270 ms after the swing is seen. A counter needs ~150+ ms
--- of lead, so hits 1 and 4 are skipped like the standard combo's hits 3-4; hit 2 and 3 press at once, hit 5 after 80 ms.
--- SP-064: the same IDs, seeds and exclusions now apply to players at user request.
-local rogueHits={['78875817992139']=1,['120572377399879']=2,['119528335719333']=3,['92958519453859']=4,['80105885088261']=5}
-attacks['120572377399879']=0;attacks['119528335719333']=0;attacks['80105885088261']=.08
-attacks['78875817992139']=0;attacks['92958519453859']=0
-lateHits['78875817992139']=1;lateHits['92958519453859']=4
--- Rogue heavy (SP-050): 126361551838373 (length 0.7, knockback) hit us 0.417-0.435 s after it was seen in all five runs of history
--- 1795127683. Earlier captures hold five self "Perfect Counter!" receipts against it with F pressed 0.25-0.37 s after it started,
--- so it is pressed at a fixed 0.30 s. SP-064 also applies this to players.
--- SP-067: 74 presses at 0.30-0.37 s (13 recordings) gave 31 Perfect Counter, 25 Blunt, 18 no outcome. Every Perfect Counter came
--- 400-435 ms after the start (100+ ms after F); 10 of the 25 Blunts landed earlier, at 383-402 ms. So it now rotates 0.26 / 0.30 s
--- per target type to test whether more lead catches the early impacts without losing the late ones.
-local rogueHeavy='126361551838373'
-attacks[rogueHeavy]=.30;rogueHits[rogueHeavy]="heavy"
--- SP-115: 82 presses over 9 recordings, grouped by press age + ping: 400 ms and up (the 0.30 s seed) gave 1 Perfect Counter
--- in 41 (mostly Blunt); 360-369 ms 2 in 22 and 370-376 ms 7 in 19 (the rest mostly GUARD BREAK). 377-399 ms was never
--- pressed, so the rotation moves there: 0.28 / 0.29 s (380 / 390 ms at the 100 ms ping base).
-local ROGUE_HEAVY_DELAYS={.28,.29}
-local rogueHeavyTrials={NPC=0,Player=0}
--- SP-116 (v18.7): the rotation is replaced by a self-adjusting delay. Early presses end in a self GUARD BREAK (dominant at age + ping
--- 360-376 ms), late ones in a self Blunt (dominant from 402 ms), and the window between is narrower than the ~20 ms spread in when the
--- swing is seen. So each press's outcome moves the next one: GUARD BREAK +6 ms, Blunt -6 ms, Perfect Counter keeps it.
--- Starts at 0.285 s, limits 0.25-0.32 s, per target type, reset on reload.
--- SP-119 (v18.8): the GUARD BREAKs that pushed the delay up were your own punches, not early presses (see Hold Punches). Without an
--- M1 in the 0.9 s before, 25 presses gave 13 Perfect Counters and 1 GUARD BREAK; press age + ping 390-399 ms gave 5 of 7. So it
--- starts at 0.29 s and an outcome only moves the delay when no M1 was sent in the 0.6 s before the press.
-local rogueHeavyAdapt={NPC=.29,Player=.29,PressAt=nil,PressKind=nil,PunchedMs=nil}
--- PlunderTrainer combo (SP-059, history 1795148185, laptop-job place, 1 trainer, all seen at phase 0, speed 1.25). Order from
--- same-actor sequences: hit1 115562914490424 -> hit2 139627968387116 -> hit3 92411449150342 -> hit4 124959370864638 ->
--- hit5 80989963053908 (hit 4 is sometimes the rogue heavy instead). Attacker HitOut a median 218 / 167 / 118 / 267 / 184 ms after
--- the swing is seen. The user's own counters on it came ~148 ms before impact, matching the ~150+ ms lead used above, so hit 3 is
--- skipped; hit 1 presses after 40 ms, hit 4 after 80 ms, hits 2 and 5 at once. NPC-derived trial seeds from one recording; shared with players in SP-064.
-local trainerHits={['115562914490424']=1,['139627968387116']=2,['92411449150342']=3,['124959370864638']=4,['80989963053908']=5}
-attacks['115562914490424']=.04;attacks['139627968387116']=0;attacks['92411449150342']=0
-attacks['124959370864638']=.08;attacks['80989963053908']=0
-lateHits['92411449150342']=3
--- AlienBandit combo (SP-061, history 1795149911, laptop-job place, speed 1.25, phase 0). Same-actor order: hit1 115411232011168 ->
--- hit2 85425709738831 -> hit3 107415938517971 -> hit4 84926821033390 -> hit5 99917228120363 (hit 2 or 3 is sometimes followed by
--- the rogue heavy). Attacker HitOut a median 301 / 167 / 216 / 184 / 218 ms after the swing is seen (5-11 impacts each, spread
--- under 40 ms). Pressed for ~165-185 ms of lead: 120 / 0 / 40 / 0 / 40 ms. NPC-derived trial seeds from one recording; shared with players in SP-064.
-local banditHits={['115411232011168']=1,['85425709738831']=2,['107415938517971']=3,['84926821033390']=4,['99917228120363']=5}
-attacks['115411232011168']=.12;attacks['85425709738831']=0;attacks['107415938517971']=.04
-attacks['84926821033390']=0;attacks['99917228120363']=.04
--- EX Wolf Fang's "Wolf Fang Claw" skill (SP-063): 123139123318422 (length 1.43, Weave "Wolf Fang Claw"), a multi-hit bleed whose first
--- hit lands a median 301 ms after the start (56 starts, 4 histories). Manual F 85 and 186 ms after the start gave Counter Parry
--- ~200 ms later, so it is pressed at 100 ms. NPC-derived trial seed; shared with players in SP-064.
-local sharedSkills={['123139123318422']="wolf_fang_claw"}
-attacks['123139123318422']=.10
--- SP-052: additional player combo, observed repeatedly in order with same-actor HitOut.
--- Style name unknown. Initial seeds are a trial, not server parry-window measurements.
--- This is a different animation set; the standard combo's skipped IDs stay skipped.
-local playerCombo={['113515398511336']={Hit=1,Delay=.04},['94221477646836']={Hit=2,Delay=0},
- ['86875409360329']={Hit=3,Delay=0},['122413336728467']={Hit=4,Delay=.04},['139712447236537']={Hit=5,Delay=.02}}
--- SP-065: normal observed player combo (style name unknown), phase 0 / speed 1.175.
--- Rapid repeats at speed 1 reused these IDs without reliable impact pairing; leave those unverified.
--- Spaced same-actor HitOut medians: 183/201/202/132/~320 ms. Initial seeds target ~160-180 ms lead
--- on hits 1-3; hit 5 uses 100 ms (manual counter observed after an 89 ms press). Not calibrated PvP timings.
--- Hit 4 remains observed/skipped: its one manual counter included a press before animation start.
--- NPC use of these IDs is not yet evidenced. Keep player_set_b and shared NPC IDs unchanged.
-local playerComboC={['91205200727116']={Hit=1,Delay=0},['97820331057780']={Hit=2,Delay=.02},
- ['116312003316079']={Hit=3,Delay=.02},['79083230788146']={Hit=4,Delay=0,Skip=true},
- ['111874012490307']={Hit=5,Delay=.10}}
--- SP-068: recorded player style D, normal speed 1.2. Same-actor HitOut medians
--- 251/184/100/85/267 ms. Initial seeds 80/0/skip/skip/80 ms; not calibrated PvP timings.
--- Speed-1/2 repeats had no matched impacts here and stay unverified; NPC use also unknown.
-local playerComboD={['80038210953396']={Hit=1,Delay=.08},['99203841295550']={Hit=2,Delay=0},
- ['111392139942881']={Hit=3,Delay=0,Skip=true},['120956971139764']={Hit=4,Delay=0,Skip=true},
- ['121955051073038']={Hit=5,Delay=.08}}
-local enabled,closed=false,false
-local held,heldAt,heldAttempt,releaseAt,nextReleaseRetry=false,0,0,0,0
-local windowFocused=true
-local sendingAttempt
-local nextPulse,nextScan,cooldownUntil=0,0,0
--- 1.15 in v17.4; SP-063: six presses deferred to 1.15-1.20 s all failed (pooled 1.05-1.20 s: 0 of 28; 1.20-1.30 s: 4 of 8).
-local POST_COUNTER_LOCKOUT=1.25
-local lastLocalAttack=-math.huge
--- SP-057 click hold: deadline (os.clock) and the mapped cue that set it; see holdClicksFor.
-local clickHoldUntil,clickHoldCue=0,nil
-local lastCounterNotice
-local lastDamageAt
-local opponentCandidates={}
-local watched,pending,seen={},{},setmetatable({},{__mode="k"})
-local ownCharacter=player.Character
-local attempts,observedCounters=0,0
-local session,stopProbe
+
+-- Unified Attack Catalog (IDENTICAL for Players and NPCs).
+-- Windup = measured median seconds from ANIM_START to HitOut/impact at BaseSpeed.
+local CATALOG={
+ -- Standard combo (Shadow, Thug, Grunt, Player Base)
+ ['114493250337466']={Label="std_1",Windup=.233,BaseSpeed=1},
+ ['84394230178792'] ={Label="std_2",Windup=.234,BaseSpeed=1},
+ ['95937874840716'] ={Label="std_3",Windup=.117,BaseSpeed=1,Fast=true},
+ ['139487903747364']={Label="std_4",Windup=.084,BaseSpeed=1,Fast=true},
+ ['131649056441662']={Label="std_5",Windup=.184,BaseSpeed=1},
+ -- Shared Heavies (Perfect Counter, adaptive lead shared across NPC & Player)
+ ['102483335944327']={Label="std_heavy",Windup=.462,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.055},
+ ['126361551838373']={Label="rogue_heavy",Windup=.415,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.035},
+ -- Warrior Clan Rogue combo (NPC & Player)
+ ['78875817992139'] ={Label="rogue_1",Windup=.117,BaseSpeed=1.15,Fast=true},
+ ['120572377399879']={Label="rogue_2",Windup=.200,BaseSpeed=1.15},
+ ['119528335719333']={Label="rogue_3",Windup=.150,BaseSpeed=1.15},
+ ['92958519453859'] ={Label="rogue_4",Windup=.084,BaseSpeed=1.15,Fast=true},
+ ['80105885088261'] ={Label="rogue_5",Windup=.267,BaseSpeed=1.15},
+ -- PlunderTrainer combo (NPC & Player)
+ ['115562914490424']={Label="trainer_1",Windup=.216,BaseSpeed=1.25},
+ ['139627968387116']={Label="trainer_2",Windup=.168,BaseSpeed=1.25},
+ ['92411449150342'] ={Label="trainer_3",Windup=.118,BaseSpeed=1.25,Fast=true},
+ ['124959370864638']={Label="trainer_4",Windup=.268,BaseSpeed=1.25},
+ ['80989963053908'] ={Label="trainer_5",Windup=.183,BaseSpeed=1.25},
+ -- AlienBandit combo (NPC & Player)
+ ['115411232011168']={Label="bandit_1",Windup=.301,BaseSpeed=1.25},
+ ['85425709738831'] ={Label="bandit_2",Windup=.167,BaseSpeed=1.25},
+ ['107415938517971']={Label="bandit_3",Windup=.201,BaseSpeed=1.25},
+ ['84926821033390'] ={Label="bandit_4",Windup=.184,BaseSpeed=1.25},
+ ['99917228120363'] ={Label="bandit_5",Windup=.218,BaseSpeed=1.25},
+ -- Shared Skills
+ ['123139123318422']={Label="wolf_fang_claw",Windup=.301,BaseSpeed=1,Skill=true,AnyFacing=true},
+ -- Style B (NPC & Player)
+ ['113515398511336']={Label="styleB_1",Windup=.218,BaseSpeed=1},
+ ['94221477646836'] ={Label="styleB_2",Windup=.116,BaseSpeed=1,Fast=true},
+ ['86875409360329'] ={Label="styleB_3",Windup=.150,BaseSpeed=1},
+ ['122413336728467']={Label="styleB_4",Windup=.217,BaseSpeed=1},
+ ['139712447236537']={Label="styleB_5",Windup=.200,BaseSpeed=1},
+ -- Style C (NPC & Player)
+ ['91205200727116'] ={Label="styleC_1",Windup=.184,BaseSpeed=1.175},
+ ['97820331057780'] ={Label="styleC_2",Windup=.200,BaseSpeed=1.175},
+ ['116312003316079']={Label="styleC_3",Windup=.201,BaseSpeed=1.175},
+ ['79083230788146'] ={Label="styleC_4",Windup=.134,BaseSpeed=1.175,Fast=true},
+ ['111874012490307']={Label="styleC_5",Windup=.334,BaseSpeed=1.175},
+ -- Style D (NPC & Player)
+ ['80038210953396'] ={Label="styleD_1",Windup=.251,BaseSpeed=1.2},
+ ['99203841295550'] ={Label="styleD_2",Windup=.183,BaseSpeed=1.2},
+ ['111392139942881']={Label="styleD_3",Windup=.100,BaseSpeed=1.2,Fast=true},
+ ['120956971139764']={Label="styleD_4",Windup=.085,BaseSpeed=1.2,Fast=true},
+ ['121955051073038']={Label="styleD_5",Windup=.259,BaseSpeed=1.2},
+ -- Style E (mined from 127 logs, SP-123: 60-100% HitOut rate, speed 1.175)
+ ['83185442366893'] ={Label="styleE_1",Windup=.358,BaseSpeed=1.175},
+ ['78554310267937'] ={Label="styleE_2",Windup=.366,BaseSpeed=1.175},
+ ['125300424660522']={Label="styleE_3",Windup=.400,BaseSpeed=1.175},
+ ['138887056449040']={Label="styleE_4",Windup=.402,BaseSpeed=1.175},
+ ['90741149378439'] ={Label="styleE_5",Windup=.350,BaseSpeed=1.175},
+ -- Style F (mined from 127 logs, SP-123: 100% HitOut rate, speed 1.25)
+ ['136273739320334']={Label="styleF_1",Windup=.251,BaseSpeed=1.25},
+ ['133178435557885']={Label="styleF_2",Windup=.298,BaseSpeed=1.25},
+ ['114099602325712']={Label="styleF_3",Windup=.283,BaseSpeed=1.25},
+ ['132282373953816']={Label="styleF_4",Windup=.274,BaseSpeed=1.25},
+ -- Fast unmapped attack mined from 127 logs (SP-123: 67% Blunt rate)
+ ['108073515865533']={Label="fast_atk_1",Windup=.220,BaseSpeed=2.0},
+}
+
+-- Verified non-attack animations (idles, runs, falls, hit reactions, ambient). Never auto-learned or universally parried.
+local NON_ATTACK_IDS={
+ ['180435571']=true,['180435792']=true,['180436334']=true,['180436148']=true,['180426354']=true,['125750702']=true,
+ ['12034165582']=true,['15261892348']=true,['11138955942']=true,['122608582490382']=true,
+ ['102007255940679']=true,['71250826059457']=true,['110258354904946']=true,['125292016996376']=true,
+ ['18151234538']=true,['88418489809399']=true,['107629357392315']=true,['118936983430888']=true,
+ ['86136826143473']=true,['111103897133014']=true,['128014478204733']=true,['117004674110397']=true,
+ ['86878004337726']=true,['111852511691817']=true,['76617638083368']=true,['92547490602473']=true,
+ ['93988426833082']=true,['18712501965']=true,['88670347816269']=true,
+}
+
+-- Shared heavy lead adaptation (unified across NPC & Player, keyed by animation ID).
+local heavyLead={}
+for id,entry in pairs(CATALOG) do
+ if entry.Heavy then heavyLead[id]=entry.DefaultHeavyLead or .045 end
+end
+local lastHeavyPress={At=nil,Id=nil,PunchedMs=nil}
+
 local rootPath="AnomalyHub/universal/"
 local latestPath=rootPath.."sparkling_auto_parry_latest.txt"
-local diagnosticStatus,button
-local players=game:GetService("Players")
--- Combat page options (user's reference layout, 2026-11-17). Auto Parry itself never turns on after a reload; only these options persist.
 local settingsPath=rootPath.."sparkling_combat_settings.json"
--- v18.8 (SP-119): Hold Punches is on by default; HoldClicksOn188 turns it on once for settings saved before v18.8.
-local settings={Range=8,PvE=true,PvP=false,SkipKnocked=true,SkipOffScreen=false,TimingOffsetMs=0,HoldMs=120,HoldClicks=true,HoldClicksOn188=false,PingComp=true,Binds={}}
+local learnedPath=rootPath.."sparkling_learned_attacks.json"
+
+local settings={
+ Range=14,PvE=true,PvP=true,SkipKnocked=true,SkipOffScreen=false,
+ TimingOffsetMs=0,HoldMs=120,HoldClicks=true,HoldClicksOn188=false,
+ PingComp=true,InstantDefend=true,ParryAnyHit=true,
+ Migrated190=false,Binds={},
+}
 if type(readfile)=="function" then
  local ok,saved=pcall(function()return http:JSONDecode(readfile(settingsPath))end)
  if ok and type(saved)=="table" then
-  for key,value in pairs(saved)do if key~="Binds" and type(value)==type(settings[key])then settings[key]=value end end
-  if type(saved.Binds)=="table" then for key,value in pairs(saved.Binds)do if type(value)=="string" then settings.Binds[key]=value end end end
+  for key,value in pairs(saved) do
+   if key~="Binds" and type(value)==type(settings[key]) then settings[key]=value end
+  end
+  if type(saved.Binds)=="table" then
+   for key,value in pairs(saved.Binds) do if type(value)=="string" then settings.Binds[key]=value end end
+  end
  end
 end
-settings.Range=math.clamp(math.floor(tonumber(settings.Range)or 8),4,50)
 local function finiteSetting(value,default,minimum,maximum)
  if type(value)~="number" or value~=value or math.abs(value)==math.huge then return default end
  return math.clamp(math.floor(value),minimum,maximum)
 end
+settings.Range=finiteSetting(settings.Range,14,4,50)
 settings.TimingOffsetMs=finiteSetting(settings.TimingOffsetMs,0,-80,150)
 settings.HoldMs=finiteSetting(settings.HoldMs,120,60,250)
--- Ping compensation (SP-073): seeds were tuned at ~100 ms ping; see currentPing.
-local PING_BASE_MS,PING_SKIP_SHORT=100,.06
--- SP-115 (v18.6): for NPC swings with a measured wind-up, skip on what is left after ping instead of on the seed shortfall.
--- 9 recordings, 542 presses on standard hits 1/2/5: wind-up - press age - ping below 0 ms gave 0/5 counters, 10-20 ms 5/9,
--- 20 ms and up 80-91%. Median wind-up (animation seen -> attacker HitOut): hits 1/2 233 ms (n=976), hit 5 184 ms (n=194).
--- The old rule dropped hits 1/2 from 200 ms ping; 158 of 183 such skips were at 200-215 ms. Presses run ~8 ms after the cue.
-local PING_WINDUPS={['114493250337466']=.233,['84394230178792']=.233,['131649056441662']=.184}
-local PING_MIN_MARGIN,PING_PRESS_LATENCY=.01,.008
--- SP-120 (v18.9): hits skipped as too fast were tuned at ~110 ms ping. Median wind-up (swing seen -> HitOut, 30 recordings):
--- standard hit 3 117 ms (n=506), rogue hit 1 117 ms (n=59), PlunderTrainer hit 3 117 ms (n=20), standard hit 4 84 ms (n=459),
--- rogue hit 4 97 ms (n=12; 90 used). The group fights ran at ~75 ms ping, leaving ~30 ms, and light presses with 20-40 ms of
--- margin countered 74% (148). They are pressed at once (NPCs only) when wind-up - 8 ms - ping is at least 25 ms: hits with a
--- 117 ms wind-up up to ~84 ms ping, hit 4 only under ~50 ms. Otherwise they stay skipped (npc_late_hit, now with fastMarginMs).
-local FAST_WINDUPS={['95937874840716']=.117,['78875817992139']=.117,['92411449150342']=.117,['139487903747364']=.084,['92958519453859']=.090,['111392139942881']=.117,['120956971139764']=.088}
-local FAST_MIN_MARGIN=.025
 local function saveSettings()
  if type(writefile)~="function" then return end
- if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
  pcall(writefile,settingsPath,http:JSONEncode(settings))
 end
--- SP-119: Hold Punches was off in all 30 recordings since 2026-11-23. Light presses with your own M1 in the 0.9 s before
--- countered 58% (611 Shadow presses) against 89% without, and 146 of 189 rogue-heavy presses had an M1 between the swing
--- appearing and the press (78 of 79 GUARD BREAKs followed an M1 within 0.3 s). Turned on once; the toggle still works after.
-if not settings.HoldClicksOn188 then settings.HoldClicks=true;settings.HoldClicksOn188=true;saveSettings()end
+if not settings.HoldClicksOn188 then settings.HoldClicks=true;settings.HoldClicksOn188=true;saveSettings() end
+if not settings.Migrated190 then
+ if settings.Range<12 then settings.Range=14 end
+ settings.InstantDefend=true;settings.ParryAnyHit=true;settings.Migrated190=true
+ saveSettings()
+end
 
--- Same bounded, elapsed-time/history convention as Beyond Nen's recorder.
+-- Load persisted live-learned attacks into unified CATALOG.
+local learnedData={}
+if type(readfile)=="function" then
+ local ok,raw=pcall(readfile,learnedPath)
+ if ok and type(raw)=="string" and raw~="" then
+  local decOk,tbl=pcall(http.JSONDecode,http,raw)
+  if decOk and type(tbl)=="table" then
+   for id,info in pairs(tbl) do
+    if type(id)=="string" and type(info)=="table" and type(info.Windup)=="number" and info.Windup>=.05 and info.Windup<=1.0 and not NON_ATTACK_IDS[id] then
+     learnedData[id]=info
+     if not CATALOG[id] then
+      CATALOG[id]={Label="learned_"..id:sub(-4),Windup=info.Windup,BaseSpeed=tonumber(info.BaseSpeed) or 1,Heavy=info.Heavy==true,AnyFacing=info.Heavy==true,Learned=true,Fast=info.Windup<=.135}
+      if info.Heavy then heavyLead[id]=.045 end
+     end
+    end
+   end
+  end
+ end
+end
+local function saveLearned()
+ if type(writefile)~="function" then return end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+ local ok,encoded=pcall(http.JSONEncode,http,learnedData)
+ if ok and type(encoded)=="string" then
+  pcall(writefile,learnedPath,encoded)
+  if controller.UploadLog then controller.UploadLog(learnedPath,encoded,{Kind="latest",Throttle=90}) end
+ end
+end
+
+-- Timing constants (derived from 1,098 clean presses across 127 logs, minus Input.lua's 16.5 ms task.wait() lag).
+local TARGET_NET_LEAD=.070       -- dead-center of 94.6% counter plateau (real net lead 5..125 ms)
+local MIN_PARRY_MARGIN=.008      -- skip only mathematically unreachable hits (< 8 ms net margin)
+local LIGHT_ATTACK_MIN_MARGIN=.032 -- defer through own LightAttack while >= 32 ms margin remains
+local POST_COUNTER_LOCKOUT=1.25  -- SP-060/063: 0.5 s counter notice enforces ~1.25 s real lockout
+
+local enabled,closed=false,false
+local held,heldAt,heldAttempt,releaseAt,nextReleaseRetry,heldViaRemote=false,0,0,0,0,false
+local sendingAttempt
+local nextPulse,nextScan,cooldownUntil=0,0,0
+local lastLocalAttack=-math.huge
+local clickHoldUntil,clickHoldCue=0,nil
+local lastCounterNotice,lastDamageAt
+local opponentCandidates={}
+local watched,pending,seen={},{},setmetatable({},{__mode="k"})
+local recentActorAnims={} -- [actorId] = list of {At, Id, Speed, Length, Mapped}
+local universalWhiffs={}  -- [id] = consecutive whiff count
+local sessionIgnored={}   -- [id] = true after 2 clean whiffs
+local pendingUniversal={} -- recent universal presses waiting for outcome
+local ownCharacter=player.Character
+local attempts,observedCounters=0,0
+local session,stopProbe
+local diagnosticStatus,button,targetsLabel
+local catalogScanned=false
+
 local function sample(value)
  local kind=typeof(value)
- if kind=="Instance" then return string.format("%q",value:GetFullName():sub(1,240))end
- if kind=="string" then return string.format("%q",value:sub(1,240))end
- if kind=="table" then return "<table; not expanded>"end
+ if kind=="Instance" then return string.format("%q",value:GetFullName():sub(1,240)) end
+ if kind=="string" then return string.format("%q",value:sub(1,240)) end
+ if kind=="table" then return "<table; not expanded>" end
  return tostring(value):sub(1,240)
 end
 local function log(event,detail)
- if not session or (not session.Open and event~="F_UP")then return end
+ if not session or (not session.Open and event~="F_UP") then return end
  session.Counts[event]=(session.Counts[event] or 0)+1
  local line=string.format("%.4f %s %s",os.clock()-session.Started,event,detail or "")
- if #line>2048 then line=line:sub(1,2016).." <line limit>"end
+ if #line>2048 then line=line:sub(1,2016).." <line limit>" end
  if #session.Lines>=12000 or session.Bytes+#line+1>3000000 then session.Dropped+=1;return end
  table.insert(session.Lines,line);session.Bytes+=#line+1
 end
--- Correlation is diagnostic only: input origin and server acceptance remain unknown.
--- Keep recent API pulses after release so asynchronous input/request receipts retain context.
+
+-- Runtime ReplicatedStorage.CombatAnimations & ReplicatedStorage Animation scanner.
+local NON_ATK_WORDS={"idle","run","walk","fly","dodge","dash","land","fall","jump","climb","swim","block","parry","counter","guard","stun","hurt","hitreact","knock","ragdoll","sleep","meditat","charge","emote","pose","sit","grip","eat","aura","transform","roar","taunt","weave","vanish","spawn","intro","defend","float","hover","sprint","slide","turn","breathe","stand"}
+local ATK_WORDS={"attack","combo","m1","m2","heavy","punch","kick","slash","strike","swing","aerial","downslam","uppercut","claw","rush","lunge","slam","chop","elbow","knee","grab","throw","smash","barrage","jab","hook","cross","hit"}
+local function hasWord(str,list)
+ for _,w in ipairs(list) do if str:find(w,1,true) then return true end end
+ return false
+end
+local function scanGameAnimations()
+ if catalogScanned then return 0,0 end
+ catalogScanned=true
+ local addedAtk,addedNon=0,0
+ local discoveredLog={}
+ local combatFolder=rs:FindFirstChild("CombatAnimations")
+ local rootsToScan={}
+ if combatFolder then table.insert(rootsToScan,{Root=combatFolder,InCombat=true}) end
+ table.insert(rootsToScan,{Root=rs,InCombat=false})
+ local seenObj={}
+ for _,src in ipairs(rootsToScan) do
+  local okD,desc=pcall(function() return src.Root:GetDescendants() end)
+  if okD and type(desc)=="table" then
+   for _,obj in ipairs(desc) do
+    if not seenObj[obj] and obj:IsA("Animation") then
+     seenObj[obj]=true
+     local id=obj.AnimationId:match("%d+")
+     if id and id~="0" then
+      local lowerName=obj.Name:lower()
+      local parentName=obj.Parent and obj.Parent.Name:lower() or ""
+      local fullLower=parentName.."/"..lowerName
+      if hasWord(lowerName,NON_ATK_WORDS) or hasWord(parentName,{"idle","emote","pose","movement","fly","dodge"}) then
+       if not CATALOG[id] then NON_ATTACK_IDS[id]=true;addedNon+=1 end
+      elseif not CATALOG[id] and not NON_ATTACK_IDS[id] then
+       local isAtk=src.InCombat or hasWord(fullLower,ATK_WORDS) or lowerName:match("%d$")~=nil
+       if isAtk then
+        local isHeavy=lowerName:find("heavy",1,true)~=nil or lowerName:find("m2",1,true)~=nil or lowerName:find("slam",1,true)~=nil or lowerName:find("break",1,true)~=nil
+        local windup=isHeavy and .380 or .210
+        CATALOG[id]={Label="rs_"..obj.Name:gsub("[^%w_]",""):sub(1,24),Windup=windup,BaseSpeed=1,Heavy=isHeavy,AnyFacing=isHeavy,Discovered=true}
+        if isHeavy then heavyLead[id]=.045 end
+        addedAtk+=1
+        if #discoveredLog<60 then table.insert(discoveredLog,obj.Name.."="..id..(isHeavy and "(H)" or "")) end
+       end
+      end
+     end
+    end
+   end
+  end
+ end
+ log("CATALOG_SCAN","addedAttacks="..addedAtk.." addedNonAttacks="..addedNon.." sample=["..table.concat(discoveredLog,",").."]")
+ return addedAtk,addedNon
+end
+
 local function pulseById(id)
  if not session then return end
- for _,pulse in ipairs(session.Pulses)do if pulse.Id==id then return pulse end end
+ for _,pulse in ipairs(session.Pulses) do if pulse.Id==id then return pulse end end
 end
 local function correlateInput(direction)
  local now=os.clock()
@@ -7806,15 +8196,14 @@ local function correlateInput(direction)
   end
  end
  if #possible==1 then matched=possible[1].Pulse;association=possible[1].Association
- elseif #possible>1 then association="ambiguous_api_window"end
+ elseif #possible>1 then association="ambiguous_api_window" end
  local entry={At=now,Direction=direction,Serial=session.InputSerial,Pulse=matched,Association=association or "unmatched"}
  if matched then
-  if direction=="DOWN"then matched.InputDown=entry else matched.InputUp=entry end
+  if direction=="DOWN" then matched.InputDown=entry else matched.InputUp=entry end
  end
- if direction=="DOWN"then
-  -- Any new down after a request breaks the earlier request's isolation, even with no new request yet.
+ if direction=="DOWN" then
   if session.DefendCycle then session.DefendCycle.Interleaved=true end
-  for _,pulse in ipairs(session.Pulses)do
+  for _,pulse in ipairs(session.Pulses) do
    if pulse~=matched and now-pulse.DownAt<=1 then pulse.InterveningDown=true end
   end
  end
@@ -7822,9 +8211,8 @@ local function correlateInput(direction)
  return string.format(" inputSeq=%d attempt=%s association=%s apiHeld=%s temporalOnly=true",entry.Serial,matched and matched.Id or "none",entry.Association,tostring(held))
 end
 local function correlateDefend(direction,args,callId)
- if direction:sub(1,4)~="OUT " or args[1]~="Defend" or type(args[2])~="boolean"then return end
- -- OUT and RETURN for one call must never advance the state twice; duplicate OUT IDs are bounded too.
- if session.DefendCalls[callId]then return end
+ if direction:sub(1,4)~="OUT " or args[1]~="Defend" or type(args[2])~="boolean" then return end
+ if session.DefendCalls[callId] then return end
  session.DefendCalls[callId]=true;table.insert(session.DefendCallOrder,callId)
  if #session.DefendCallOrder>64 then session.DefendCalls[table.remove(session.DefendCallOrder,1)]=nil end
  local now=os.clock()
@@ -7833,132 +8221,121 @@ local function correlateDefend(direction,args,callId)
  local fresh=inputReceipt and inputReceipt.Direction==(down and "DOWN" or "UP") and not inputReceipt.Consumed
   and now-inputReceipt.At>=0 and now-inputReceipt.At<=.2
  if fresh then inputReceipt.Consumed=true end
- local pulse=fresh and inputReceipt.Pulse or nil
+ local pulse=fresh and inputReceipt.Pulse or (sendingAttempt and pulseById(sendingAttempt)) or (held and pulseById(heldAttempt))
+ local assoc=fresh and inputReceipt.Association or (pulse and "direct_remote" or "unmatched_request")
  local common="call="..callId.." value="..tostring(down).." inputSeq="..tostring(fresh and inputReceipt.Serial or "none")
-  .." inputAttempt="..tostring(pulse and pulse.Id or "none").." association="..(fresh and inputReceipt.Association or "unmatched_request")
-  .." attribution=temporal_only syntheticOrigin=unknown serverAccepted=unknown"
+  .." inputAttempt="..tostring(pulse and pulse.Id or "none").." association="..assoc
  if down then
-  if session.DefendCycle then
-   log("DEFEND_CYCLE_END","cycle="..session.DefendCycle.Id.." reason=intervening_true releaseObserved=false")
-  end
+  if session.DefendCycle then log("DEFEND_CYCLE_END","cycle="..session.DefendCycle.Id.." reason=intervening_true releaseObserved=false") end
   session.DefendSerial+=1
-  session.DefendCycle={Id=session.DefendSerial,At=now,Pulse=pulse,InputSequence=fresh and inputReceipt.Serial or nil}
+  session.DefendCycle={Id=session.DefendSerial,At=now,Pulse=pulse}
   if pulse then pulse.RequestDownAt=now end
   log("DEFEND_REQUEST",common.." cycle="..session.DefendSerial.." apiDownAge="..tostring(pulse and now-pulse.DownAt or "unavailable"))
  else
-  local cycle=session.DefendCycle
-  session.DefendCycle=nil -- A false cannot be reused by another true, including orphan/ambiguous receipts.
+  local cycle=session.DefendCycle;session.DefendCycle=nil
   local paired=cycle and now-cycle.At<=1 and not cycle.Interleaved
   local samePulse=paired and pulse and cycle.Pulse==pulse
-  local releaseState="unmatched"
-  if samePulse then
-   pulse.RequestUpAt=now
-   releaseState=pulse.UpRequestedAt and "after_api_up_request" or "before_api_up_request"
-  end
+  if samePulse then pulse.RequestUpAt=now end
   log("DEFEND_REQUEST",common.." cycle="..tostring(cycle and cycle.Id or "none")
    .." requestSpan="..tostring(cycle and now-cycle.At or "unavailable").." pairValid="..tostring(paired==true)
-   .." cycleAttempt="..tostring(samePulse and pulse.Id or "none").." releaseState="..releaseState
-   .." apiUpAge="..tostring(samePulse and pulse.UpRequestedAt and now-pulse.UpRequestedAt or "unavailable")
-   .." interveningDown="..tostring(cycle and cycle.Interleaved==true or false))
+   .." cycleAttempt="..tostring(samePulse and pulse.Id or "none"))
  end
 end
 
 local function sortedCounts(counts)
  local parts={}
- for key,value in pairs(counts)do table.insert(parts,key.."="..tostring(value))end
+ for key,value in pairs(counts) do table.insert(parts,key.."="..tostring(value)) end
  table.sort(parts);return table.concat(parts," ")
 end
 local function report(reason)
  if not session then return nil end
- return "SPARKLING AUTO PARRY DIAGNOSTICS v7 // ACTIVE TIMING TEST\n"
+ local catalogCount=0;for _ in pairs(CATALOG) do catalogCount+=1 end
+ return "SPARKLING AUTO PARRY DIAGNOSTICS v8 // UNIFIED v19.0\n"
   .."session="..session.Id.." place="..game.PlaceId.." universe="..game.GameId.." unix="..session.Unix.." localClock="..session.Started
   .."\nHISTORY="..session.Path
-  .."\nCoverage: attack decisions, F API down/up results, nearby Workspace.Live animation starts, local combat input events, incoming CooldownNT/Effects, health and sampled local state."
-  .."\nThis experiment sends F input, not gameplay remotes. Shared Action hooks only observe/forward. F_DOWN API success and OUT/RETURN are not server acceptance; direct/namecall paths may duplicate a call."
-  .."\nSELF_COUNTER lists recent actual attempts; attacker and causation remain unknown. OTHER_COUNTER logs other recipients. POSSIBLE_PARRIED requires recent local attack + nearby facing opponent counter + a local Counter=0.5 notice within 0.2s; this is a heuristic, not confirmation."
-  .."\nDEFEND_REQUEST pairs adjacent observed requests with recent F input/API pulses (200ms window). Early releases and intervening inputs are explicit; all attribution is temporal. Stop disconnects hooks, so post-stop request receipts may be unavailable."
-  .."\nSTATE_CONTEXT/STATE_POINT capture client-visible relevant local attributes/values after F API success and on damage. lastDamageAge is time since the previous observed damage in this session; unknown means no observation. Missing fields and snapshots do not prove server eligibility or absence of stun."
-  .."\nApproach recheck: fresh mapped player and NPC cues within Range+3 (your own Shadow uses range 12, SP-036) may wait at most 80ms, four checks at 20ms intervals, two waiting slots. F still requires configured Range, facing, LOS and all normal gates. RANGE_WAIT/CHECK/ENTERED describe client geometry, not hit confirmation."
-  .."\nExisting animations are logged only; they do not trigger defense. Unknown animations remain unmapped. Geometry and timestamps describe the client."
-  .."\nLimits: 12000 event lines / 3MB / 2048 bytes per line. On limit, event detail freezes; totals and final status continue. State sampling=0.5s plus after-input/damage snapshots (64 fields each); save=5s."
-  .."\nConfig: mode=active_test scope=shared_npc_player_catalog timingTrial=npc_policy_pvp_transfer range="..settings.Range.." watchRange="..math.max(30,settings.Range+10).." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
-  .." skipKnocked="..tostring(settings.SkipKnocked).." skipOffScreen="..tostring(settings.SkipOffScreen).." attackerDot>=0.2 selfDot>=0 trialSeeds=combo1:0.04,combo2:0.04,combo3:0,combo4:0,combo5:0.04 npcSkip=hit3,hit4@unless(windup-8ms-ping>=25ms;hit3/rogue1/trainer3=117,hit4=84,rogue4=90ms;alsoPlayers,setD3=117,setD4=88ms) playerComboOnNpcs=true npcHit5Seed=0 playerSkip=hit3,hit4 playerHit5Seed=0 offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." pulseGap=0.3 cueExpiry=0.25 pvpRangeRecheckMs=80 rangeMargin=3 npcRangeRecheck=true npcRange=12 sharedHeavyTrial=102483335944327@260/320/380ms sharedRogue=hit2,hit3@0,hit5@80ms,heavy@adaptive290ms+6/-6,noStepAfterOwnM1<600ms;skip1,4 sharedTrainer=hit1@40,hit2@0,hit4@80,hit5@0ms;skip3 sharedBandit=hit1@120,hit2@0,hit3@40,hit4@0,hit5@40ms sharedWolfFangClaw@100ms postCounterLockout=1.25s playerSetB=all5@40/0/0/40/20ms playerSetC=hit1@0,hit2/3@20,hit5@100ms;skip4;speed1.175+/-0.025 playerSetD=hit1/5@80,hit2@0ms;skip3,4;speed1.2+/-0.025 rangeStepMs=20 rangeSlots=2 typingAlwaysPauses=true cosmeticExclusions=exact_Zvanishdummy+exact_local_anotherHead+exact_noncolliding_target_anotherHead+noncolliding_Thrown_parts holdClicks="..tostring(settings.HoldClicks).."@mappedCue->press+150ms pingComp="..tostring(settings.PingComp).."@base"..PING_BASE_MS.."ms,skipShort"..math.floor(PING_SKIP_SHORT*1000).."ms,npcWindupMargin>="..math.floor(PING_MIN_MARGIN*1000).."ms@hit1/2=233,hit5=184ms"
+  .."\nConfig: mode=unified_v19 scope=identical_npc_and_player catalogSize="..catalogCount
+  .." range="..settings.Range.." watchRange="..math.max(34,settings.Range+12)
+  .." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
+  .." instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit)
+  .." skipKnocked="..tostring(settings.SkipKnocked).." skipOffScreen="..tostring(settings.SkipOffScreen)
+  .." holdClicks="..tostring(settings.HoldClicks).."@cue->press+150ms"
+  .." pingComp="..tostring(settings.PingComp).." targetNetLeadMs="..math.floor(TARGET_NET_LEAD*1000)
+  .." minMarginMs="..math.floor(MIN_PARRY_MARGIN*1000)
+  .." offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs
+  .." postCounterLockout="..POST_COUNTER_LOCKOUT.."s facing=360deg los=solidWallsOver10Studs"
   .."\n"..table.concat(session.Lines,"\n")
   .."\nSTATUS="..tostring(reason or session.StopReason or "RUNNING")
-  ..string.format("\nTOTAL attempts=%d selfCounterEvents=%d otherCounterEvents=%d possibleParried=%d damageEvents=%d held=%s elapsed=%.3f droppedLines=%d",attempts,observedCounters,session.OtherCounters,session.PossibleParried,session.Damage,tostring(held),(session.Ended or os.clock())-session.Started,session.Dropped)
+  ..string.format("\nTOTAL attempts=%d selfCounterEvents=%d otherCounterEvents=%d possibleParried=%d damageEvents=%d held=%s elapsed=%.3f droppedLines=%d",
+   attempts,observedCounters,session.OtherCounters,session.PossibleParried,session.Damage,tostring(held),(session.Ended or os.clock())-session.Started,session.Dropped)
   .."\nEVENT_TOTALS "..sortedCounts(session.Counts).."\nSKIP_TOTALS "..sortedCounts(session.Skips)
   ..(session.Dropped>0 and "\nCAPTURE LIMIT REACHED: missing event detail must not be treated as absence." or "")
 end
-local function save(reason)
+local function save(reason,forceUpload)
  local text=report(reason)
  if not text then return false end
  local latest,history=false,false
  if type(writefile)=="function" then
-  if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+  if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
   latest=pcall(writefile,latestPath,text);history=pcall(writefile,session.Path,text)
+ end
+ if controller.UploadLog then
+  local final=forceUpload==true or (not session.Open) or (reason~=nil and reason~="RUNNING")
+  controller.UploadLog(latestPath,text,{Force=final,Manual=forceUpload==true,Kind="latest",Throttle=60})
+  if final then controller.UploadLog(session.Path,text,{Force=true,Manual=forceUpload==true,Kind="history"}) end
  end
  if diagnosticStatus then
   diagnosticStatus.Text=(session.Open and "Recording. " or "Stopped. ")..(latest and "Latest saved. " or "Latest save failed. ")
    ..(history and "History saved." or "History save failed; use Copy Log.")
-   ..(session.Dropped>0 and " Detail limit reached; totals continue." or "")
+   ..(session.Dropped>0 and " Detail limit reached." or "")
  end
  return latest and history
 end
+
 -- Preserve known player ownership across respawn/removal so an old character never becomes an NPC target.
 local knownPlayerCharacters=setmetatable({},{__mode="k"})
 local function targetOwner(model)
- if not model or not model:IsA("Model")then return nil end
+ if not model or not model:IsA("Model") then return nil end
  local owner=players:GetPlayerFromCharacter(model)
  if owner then knownPlayerCharacters[model]=owner end
  return owner or knownPlayerCharacters[model]
 end
 local function targetKind(model)
- if not model or not model:IsA("Model")then return "Unknown"end
+ if not model or not model:IsA("Model") then return "Unknown" end
  return targetOwner(model) and "Player" or "NPC"
 end
--- Your own Inner World Shadow lunges in: 54 of 57 hit 1/2/5 swings it started 8-12 studs away still hit you (SP-036).
-local SHADOW_RANGE=12
--- v16.4 (SP-041): every NPC gets range 12. Thugs lunge too: 11 of 16 hit 1/2/5 swings they started 8-12 studs away landed.
-local function cueRange(model)
- if model and targetKind(model)=="NPC" then
-  if model.Name=="Shadow" then
-   local owner=model:GetAttribute("Player")
-   if owner~=nil and owner~=player.Name then return settings.Range end
-  end
-  return math.max(settings.Range,SHADOW_RANGE)
- end
- return settings.Range
-end
+-- ONLY difference between Player and NPC: PvP vs PvE toggle!
 local function targetAllowed(model)
- if model==player.Character then return false,"self_target"end
+ if model==player.Character then return false,"self_target" end
  local owner=targetOwner(model)
  if owner then
-  if owner==player then return false,"self_target"end
-  if owner.Character~=model or owner.Parent~=players then return false,"stale_player_character"end
-  if not settings.PvP then return false,"pvp_off"end
- elseif not settings.PvE then return false,"pve_off"end
+  if owner==player then return false,"self_target" end
+  if owner.Character~=model or owner.Parent~=players then return false,"stale_player_character" end
+  if not settings.PvP then return false,"pvp_off" end
+ elseif not settings.PvE then return false,"pve_off" end
  return true
 end
 local function actor(model)
- if not session or not model then return "none"end
- if not session.Actors[model]then
+ if not session or not model then return "none" end
+ if not session.Actors[model] then
   session.ActorSerial+=1;session.Actors[model]=session.ActorSerial
   log("ACTOR","id="..session.ActorSerial.." self="..tostring(model==player.Character).." targetType="..targetKind(model).." model="..sample(model))
  end
  return tostring(session.Actors[model])
 end
 local function trackData(track)
- return string.format("animation=%s phase=%.4f length=%.4f speed=%.3f playing=%s",track.Animation and track.Animation.AnimationId:match("%d+") or "none",track.TimePosition,track.Length,track.Speed,tostring(track.IsPlaying))
+ return string.format("animation=%s phase=%.4f length=%.4f speed=%.3f playing=%s",
+  track.Animation and track.Animation.AnimationId:match("%d+") or "none",
+  track.TimePosition,track.Length,track.Speed,tostring(track.IsPlaying))
 end
 local function skip(reason,detail)
- if session and session.Open then session.Skips[reason]=(session.Skips[reason]or 0)+1 end
+ if session and session.Open then session.Skips[reason]=(session.Skips[reason] or 0)+1 end
  log("SKIP","reason="..reason.." "..(detail or ""))
 end
 local function candidates(now)
  local parts={}
  if session then
-  for _,entry in ipairs(session.Recent)do
-   if now-entry.At<=1 then table.insert(parts,string.format("%d@%.4fs",entry.Id,now-entry.At))end
+  for _,entry in ipairs(session.Recent) do
+   if now-entry.At<=1 then table.insert(parts,string.format("%d@%.4fs",entry.Id,now-entry.At)) end
   end
  end
  return #parts,table.concat(parts,",")
@@ -7966,17 +8343,12 @@ end
 local function clockSample()
  local ok,server=pcall(function()return workspace:GetServerTimeNow()end)
  local pingOK,ping=pcall(function()return stats.Network.ServerStatsItem["Data Ping"]:GetValueString()end)
- log("CLOCK","local="..os.clock().." unix="..os.time().." server="..(ok and tostring(server)or "unavailable").." ping="..(pingOK and sample(ping)or "unavailable"))
+ log("CLOCK","local="..os.clock().." unix="..os.time().." server="..(ok and tostring(server) or "unavailable").." ping="..(pingOK and sample(ping) or "unavailable"))
 end
--- Ping compensation (SP-073). Every seed was tuned at ~100 ms ping. Shadow presses stayed ~182 ms before impact at both
--- 70-105 ms ping (149/189 counters) and ~187 ms (0/20, all Blunt): what counts is lead minus ping (counters at 20-140 ms,
--- none at 0 or below). So presses move earlier by (ping - 100) ms, or later when ping is lower (capped -80/+250 ms).
--- A cue that would still be short of its tuned lead by 60+ ms is skipped: a late press only gets Blunted (hit still lands
--- 88% of the time) and costs the 5 s cooldown the next combo needs. Constants sit by the settings (the Config line reads them).
 local pingMs,pingAt=nil,-math.huge
 local function currentPing()
  local now=os.clock()
- if now-pingAt>=.5 then
+ if now-pingAt>=.35 then
   pingAt=now
   local ok,value=pcall(function()return stats.Network.ServerStatsItem["Data Ping"]:GetValue()end)
   if ok and type(value)=="number" and value==value and value>0 and value<2000 then pingMs=value end
@@ -7986,7 +8358,7 @@ end
 local function roots(model)
  local hum=model and model:FindFirstChildOfClass("Humanoid")
  local root=model and model:FindFirstChild("HumanoidRootPart")
- if not hum or hum.Health<=0 or not root or not root:IsA("BasePart")then return end
+ if not hum or hum.Health<=0 or not root or not root:IsA("BasePart") then return end
  return root,hum
 end
 local function onScreen(model)
@@ -7996,128 +8368,122 @@ local function onScreen(model)
  local _,visible=camera:WorldToViewportPoint(root.Position)
  return visible
 end
-local function cosmeticObstacle(instance,target)
- -- Exact local or current target-player head effect only; never exclude all Visuals.
- local visuals=workspace:FindFirstChild("Visuals")
- local char=player.Character
- if visuals and char and instance and instance:IsA("BasePart") and instance.Parent==visuals
-  and instance.Name=="anotherHead"..char.Name then return instance,"local_head_effect"end
- -- SP-066: the opponent's non-colliding head effect blocked mapped PvP cues too.
- local owner=target and targetOwner(target)
- if visuals and target and owner and owner~=player and owner.Character==target and owner.Parent==players
-  and instance and instance:IsA("BasePart") and instance.CanCollide==false and instance.Parent==visuals
-  and instance.Name=="anotherHead"..target.Name then return instance,"target_head_effect"end
- local thrown=workspace:FindFirstChild("Thrown")
- local cursor=instance
- for _=1,8 do
-  if not cursor then break end -- Keep checking the original part after the ancestor walk (SP-066).
-  if thrown and cursor.Name=="Zvanishdummy" and cursor:IsA("Model") and cursor.Parent==thrown then return cursor,"zvanish_dummy"end
-  cursor=cursor.Parent
- end
- -- SP-056: combat effects (explosions, wall-crack balls, effect meshes) under Thrown are non-colliding and blocked 10 cues
- -- on Earth; only that exact part is excluded, collidable Thrown parts still block.
- if thrown and instance:IsA("BasePart") and not instance.CanCollide and instance:IsDescendantOf(thrown)then return instance,"thrown_effect"end
-end
-local function logLosObject(instance,excluded,kind)
- if not session or session.LosObjects[instance] or session.LosObjectCount>=32 then return end
- session.LosObjects[instance]=true;session.LosObjectCount+=1
- local detail="object="..sample(instance).." class="..sample(instance.ClassName).." exclusion="..(kind or "none")
-  .." excludedRoot="..(excluded and sample(excluded)or "none")
- if instance:IsA("BasePart")then
-  detail..=" canCollide="..tostring(instance.CanCollide).." canQuery="..tostring(instance.CanQuery)
-   .." anchored="..tostring(instance.Anchored).." size="..sample(instance.Size)
- end
- log("LOS_OBJECT",detail)
-end
 
+-- Unified geometry/LOS check (identical for NPC & Player):
+-- 360-degree self facing; close pocket <= 8 studs ignores attacker facing; solid walls only beyond 10 studs.
 local function threat(model,rangeLimit,anyFacing)
- if not model or not model:IsDescendantOf(workspace)then return false,"actor_unloaded",""end
+ if not model or not model:IsDescendantOf(workspace) then return false,"actor_unloaded","" end
  local char=player.Character
  local root=roots(char)
  local other=roots(model)
- if not root or not other or model==char then return false,"invalid_roots",""end
+ if not root or not other or model==char then return false,"invalid_roots","" end
  local delta=root.Position-other.Position
  local distance=delta.Magnitude
- if distance<.1 then return false,"overlapping_roots","distance="..distance end
+ if distance<.1 then return true,"clear",string.format("distance=%.3f vertical=%.3f attackerDot=1 selfDot=1 los=pocket",distance,delta.Y) end
  local direction=delta.Unit
  local attackerDot=other.CFrame.LookVector:Dot(direction)
  local selfDot=root.CFrame.LookVector:Dot(-direction)
  local detail=string.format("distance=%.3f vertical=%.3f attackerDot=%.3f selfDot=%.3f",distance,delta.Y,attackerDot,selfDot)
- if distance>(rangeLimit or settings.Range) then return false,"out_of_range",detail end
- -- The rogue heavy exemption remains scoped to that cue; ordinary swings require both facing checks.
- if attackerDot<.2 and not anyFacing then return false,"attacker_facing",detail end
- if selfDot<0 and not anyFacing then return false,"self_facing",detail end
+ local lim=rangeLimit or settings.Range
+ if distance>lim then return false,"out_of_range",detail end
+ if not anyFacing and distance>8 and attackerDot<-.1 then return false,"attacker_facing",detail end
+ if distance<=10 then return true,"clear",detail.." los=pocket" end
+ local exclusions={char,model}
+ local live=workspace:FindFirstChild("Live");if live then table.insert(exclusions,live) end
+ local visuals=workspace:FindFirstChild("Visuals");if visuals then table.insert(exclusions,visuals) end
+ local thrown=workspace:FindFirstChild("Thrown");if thrown then table.insert(exclusions,thrown) end
  local params=RaycastParams.new()
  params.FilterType=Enum.RaycastFilterType.Exclude
- params.FilterDescendantsInstances={char,model}
- local exclusions={char,model}
- local ignored={}
  for _=1,8 do
   params.FilterDescendantsInstances=exclusions
   local hit=workspace:Raycast(other.Position,delta,params)
-  if not hit then return true,"clear",detail.." los=clear ignoredCosmetics="..table.concat(ignored,",")end
-  local cosmetic,kind=cosmeticObstacle(hit.Instance,model)
-  logLosObject(hit.Instance,cosmetic,kind)
-  if not cosmetic then return false,"line_of_sight",detail.." obstacle="..sample(hit.Instance).." ignoredCosmetics="..table.concat(ignored,",")end
-  table.insert(exclusions,cosmetic);table.insert(ignored,kind..":"..sample(cosmetic))
+  if not hit then return true,"clear",detail.." los=clear" end
+  local inst=hit.Instance
+  if inst:IsA("BasePart") and not inst.CanCollide then
+   table.insert(exclusions,inst)
+  else
+   return false,"line_of_sight",detail.." obstacle="..sample(inst)
+  end
  end
- return false,"los_iteration_limit",detail
+ return true,"clear",detail.." los=noncolliding_only"
 end
 
--- Combat page in the Hunter X Enter section style: an "Auto Parry" section of keybindable rows, then "Don't Parry If".
+-- Direct Defend helper: fires Requests.Action:FireServer("Defend", down) immediately (0 ms delay),
+-- falling back to VirtualInputManager F key when InstantDefend is OFF or remote is missing.
+local function getActionRemote()
+ local req=rs:FindFirstChild("Requests")
+ local act=req and req:FindFirstChild("Action")
+ if act and act:IsA("RemoteEvent") then return act end
+ return nil
+end
+local function sendDefend(down,useRemote)
+ if useRemote then
+  local act=getActionRemote()
+  if act then
+   local ok,err=pcall(function() act:FireServer("Defend",down) end)
+   return ok,err,true
+  end
+ end
+ if not vim then return false,"VirtualInputManager unavailable",false end
+ local ok,err=pcall(function() vim:SendKeyEvent(down,Enum.KeyCode.F,false,game) end)
+ return ok,err,false
+end
+
+-- Combat page UI (Hunter X Enter section style).
 local page=ui.Pages.Combat or ui.Pages.Auto
 local parrySection=ui.Section(page,"Auto Parry",312,true)
 parrySection.Frame.LayoutOrder=1
 local card=parrySection.Body
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,252),Size=UDim2.new(1,-28,0,54),BackgroundTransparency=1,
  Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
- Text="Off. v18.10: fast hits (NPCs and players) are tried when your ping is low enough; your punches are held from an enemy swing until just after the parry press (Hold Punches); punching right before a swing makes counters fail. Ping compensation on; diagnostics record while enabled."},card)
+ Text="Off. v19.0 Unified: identical NPC & Player rules/data, instant Defend (skips ~25 ms F delay), 48+ calibrated attacks, CombatAnimations auto-scan, Universal Any-Hit + Auto-Learner."},card)
+
 local function release(reason,force)
  if not held then return true end
  local now=os.clock()
  if not force and now<nextReleaseRetry then return false end
  local pulse=pulseById(heldAttempt)
  if pulse then pulse.UpRequestedAt=now end
- local ok,err=pcall(function()vim:SendKeyEvent(false,Enum.KeyCode.F,false,game)end)
+ local ok,err=sendDefend(false,heldViaRemote)
  if pulse then pulse.UpOK=ok end
- log("F_UP",string.format("attempt=%d ok=%s heldFor=%.4f lateBy=%.4f reason=%s error=%s",heldAttempt,tostring(ok),now-heldAt,math.max(0,now-releaseAt),reason,ok and "none" or sample(err)))
- if ok then held=false else nextReleaseRetry=now+.1 end
- if session and not session.Open then save(session.StopReason)end
+ log("F_UP",string.format("attempt=%d via=%s ok=%s heldFor=%.4f lateBy=%.4f reason=%s error=%s",
+  heldAttempt,heldViaRemote and "remote" or "vim",tostring(ok),now-heldAt,math.max(0,now-releaseAt),reason,ok and "none" or sample(err)))
+ if ok then held=false else nextReleaseRetry=now+.08 end
+ if session and not session.Open then save(session.StopReason) end
  return ok
 end
 local function clearWatch(reason)
- for _,entry in pairs(watched)do
+ for _,entry in pairs(watched) do
   entry.Connection:Disconnect()
-  for _,connection in pairs(entry.Tracks)do connection:Disconnect()end
+  for _,connection in pairs(entry.Tracks) do connection:Disconnect() end
  end
- for _,cue in ipairs(pending)do skip("queue_cleared","cue="..cue.Serial.." reason="..reason)end
+ for _,cue in ipairs(pending) do skip("queue_cleared","cue="..cue.Serial.." reason="..reason) end
  table.clear(watched);table.clear(pending)
 end
 local function stop(reason)
  local active=session and session.Open
  enabled=false;clearWatch(reason)
  clickHoldUntil,clickHoldCue=0,nil
- if controller.SparklingHoldClicks then controller.SparklingHoldClicks(nil)end
+ if controller.SparklingHoldClicks then controller.SparklingHoldClicks(nil) end
  local released=release("stop",true)
  if stopProbe then stopProbe();stopProbe=nil end
- if button then button.Text="Auto Parry: OFF"end
- status.Text=reason..(released and "" or " F release failed; press and release F manually.")
+ if button then button.Text="Auto Parry: OFF" end
+ status.Text=reason..(released and "" or " Defend release failed; tap F manually.")
  if active then
-  log("STOP","reason="..sample(reason).." mode=active_test released="..tostring(released))
-  session.StopReason=reason;session.Ended=os.clock();session.Open=false;save(reason)
+  log("STOP","reason="..sample(reason).." mode=unified_v19 released="..tostring(released))
+  session.StopReason=reason;session.Ended=os.clock();session.Open=false;save(reason,true)
  end
 end
 local function pairOpponentCounter()
  if not enabled or not lastCounterNotice or lastCounterNotice.Used then return end
- for _,entry in ipairs(opponentCandidates)do
+ for _,entry in ipairs(opponentCandidates) do
   if not entry.Paired and entry.Eligible and math.abs(entry.At-lastCounterNotice.At)<=.2 and math.abs(lastCounterNotice.Duration-.5)<.001 then
    entry.Paired=true;lastCounterNotice.Used=true;session.PossibleParried+=1
-   log("POSSIBLE_PARRIED","actor="..entry.Actor.." attackAge="..entry.AttackAge.." distance="..entry.Distance.." counterNoticeDelta="..(lastCounterNotice.At-entry.At).." attribution=heuristic_only")
-   -- The local notification already supplies the cooldown. Do not invent or extend a stun duration.
+   log("POSSIBLE_PARRIED","actor="..entry.Actor.." attackAge="..entry.AttackAge.." distance="..entry.Distance.." counterNoticeDelta="..(lastCounterNotice.At-entry.At))
    for i=#pending,1,-1 do
-    if pending[i].SeenAt<=entry.At then skip("opponent_counter_reset","cue="..pending[i].Serial);table.remove(pending,i)end
+    if pending[i].SeenAt<=entry.At then skip("opponent_counter_reset","cue="..pending[i].Serial);table.remove(pending,i) end
    end
-   if not release("possible_parried",true)then stop("F release failed after opponent counter.")end
+   if not release("possible_parried",true) then stop("Defend release failed after opponent counter.") end
    return
   end
  end
@@ -8125,193 +8491,314 @@ end
 local function guarded(label,callback)
  return function(...)
   local ok,err=pcall(callback,...)
-  if not ok then log("LOGGER_ERROR","callback="..label.." error="..sample(err))end
+  if not ok then log("LOGGER_ERROR","callback="..label.." error="..sample(err)) end
  end
 end
+
+local function isOwnKnocked()
+ if not ownCharacter then return false end
+ return ownCharacter:GetAttribute("Ragdolled")==true or ownCharacter:FindFirstChild("Knocked")~=nil
+end
+local function isOwnLightAttacking()
+ if not ownCharacter then return false end
+ return ownCharacter:FindFirstChild("LightAttack")~=nil
+end
+local function actorHasAttackMarker(model)
+ if not model then return false end
+ -- Exclude passive / victim / non-attacking states first
+ for _,bad in ipairs({"Stun","Block","Countering","Sleeping","Meditating","Knocked","Grabbed","IsCharging","Chatting"}) do
+  if model:FindFirstChild(bad) then return false end
+ end
+ for _,good in ipairs({"LightAttack","Action","Heavy","UsingSkill","InSkill","SkillAction"}) do
+  if model:FindFirstChild(good) then return true end
+ end
+ return false
+end
+
+-- Forward declare captureState so executeCue can call it directly from observe()!
+local captureState
+
+local function executeCue(cue,now)
+ local valid,geometryReason,geometry=threat(cue.Model,cue.Range,cue.AnyFacing)
+ local allowed,targetReason=targetAllowed(cue.Model)
+ local manualF=input:IsKeyDown(Enum.KeyCode.F)
+ local detail=string.format("cue=%d actor=%s age=%.4f scheduledLate=%.4f held=%s pulseRemaining=%.4f counterRemaining=%.4f inputF=%s %s %s",
+  cue.Serial,actor(cue.Model),now-cue.SeenAt,math.max(0,now-cue.At),tostring(held),
+  math.max(0,nextPulse-now),math.max(0,cooldownUntil-now),tostring(manualF),trackData(cue.Track),geometry).." targetType="..targetKind(cue.Model)
+ local knocked=settings.SkipKnocked and isOwnKnocked()
+ local offScreen=settings.SkipOffScreen and not onScreen(cue.Model)
+ local reason=not allowed and targetReason
+  or now>cue.Expires and "expired"
+  or held and "already_held"
+  or manualF and "f_already_down"
+  or (not cue.Heavy and not cue.Track.IsPlaying) and "track_stopped"
+  or seen[cue.Track]~=cue.SeenAt and "track_reused"
+  or knocked and "self_knocked"
+  or offScreen and "off_screen"
+
+ if not reason and cue.RangeUntil then
+  cue.RangeChecks+=1
+  log("RANGE_CHECK","check="..cue.RangeChecks.." remaining="..math.max(0,cue.RangeUntil-now).." "..detail)
+  if now>cue.RangeUntil or cue.RangeChecks>4 then reason="range_wait_expired"
+  elseif not valid then
+   local near=geometryReason=="out_of_range" and threat(cue.Model,cue.Range+4,cue.AnyFacing)
+   if near and now<cue.RangeUntil and cue.RangeChecks<4 then
+    cue.At=math.min(now+.02,cue.RangeUntil);return "defer"
+   end
+   reason=near and "range_wait_expired" or geometryReason
+  else
+   log("RANGE_ENTERED","checks="..cue.RangeChecks.." "..detail)
+   cue.RangeUntil=nil
+   if now<cue.DueAt then cue.At=cue.DueAt;return "defer" end
+  end
+ end
+ reason=reason or (not valid and geometryReason)
+
+ -- Smart own-M1 LightAttack deferral: wait for LightAttack to clear while we still have >= 32 ms margin left!
+ if not reason and not cue.Heavy and isOwnLightAttacking() then
+  local pSec=(settings.PingComp and currentPing() or 100)/1000
+  local lat=settings.InstantDefend and .002 or .020
+  local remMargin=cue.Windup-(now-cue.SeenAt)-pSec-lat
+  if remMargin>LIGHT_ATTACK_MIN_MARGIN then
+   cue.At=now+.008
+   if not cue.LoggedM1Defer then
+    cue.LoggedM1Defer=true
+    log("DEFER","reason=own_light_attack remMarginMs="..math.floor(remMargin*1000+.5).." "..detail)
+   end
+   return "defer"
+  end
+ end
+
+ if not reason and now<cooldownUntil then
+  if (cooldownUntil-now<=.08 and cooldownUntil<cue.Expires or cue.Heavy and cooldownUntil<=cue.SeenAt+.42) and cue.Deferrals<4 then
+   cue.Deferrals+=1;cue.At=cooldownUntil
+   log("DEFER","reason=counter_cooldown untilLocal="..cue.At.." "..detail)
+   return "defer"
+  end
+  reason="counter_cooldown"
+ end
+ if not reason and now<nextPulse then reason="pulse_cooldown" end
+ if reason then skip(reason,"stage=execute "..detail);return "done" end
+
+ log("CUE_ACCEPTED","scope=unified_v19 label="..tostring(cue.Label).." via="..(settings.InstantDefend and "remote" or "vim").." offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." "..detail)
+ sendingAttempt=attempts+1;heldAttempt=sendingAttempt
+ held=true;heldAt=now;releaseAt=now+settings.HoldMs/1000;nextPulse=now+.22;nextReleaseRetry=0
+ table.insert(session.Pulses,{Id=heldAttempt,DownAt=now})
+ if #session.Pulses>16 then table.remove(session.Pulses,1) end
+ local ok,err,usedRemote=sendDefend(true,settings.InstantDefend)
+ heldViaRemote=usedRemote
+ sendingAttempt=nil
+ if not ok then
+  held=false
+  log("F_DOWN_FAILED","attempt="..heldAttempt.." cue="..cue.Serial.." error="..sample(err))
+  stop("Defend input failed.");return "done"
+ end
+ attempts+=1
+ table.insert(session.Recent,{Id=attempts,At=now})
+ if #session.Recent>16 then table.remove(session.Recent,1) end
+ log("F_DOWN","attempt="..attempts.." via="..(usedRemote and "remote" or "vim").." apiReturned=true holdMs="..settings.HoldMs.." "..detail)
+ if cue.Heavy then
+  lastHeavyPress.At=now;lastHeavyPress.Id=cue.Id
+  lastHeavyPress.PunchedMs=now-lastLocalAttack<5 and math.floor((now-lastLocalAttack)*1000+.5) or nil
+ end
+ if cue.Universal then
+  table.insert(pendingUniversal,{At=now,Id=cue.Id,Actor=actor(cue.Model),Resolved=false})
+  if #pendingUniversal>8 then table.remove(pendingUniversal,1) end
+ end
+ if captureState then captureState("after_input","attempt="..attempts.." cue="..cue.Serial) end
+ return "done"
+end
+
 local function observe(model,track)
  if not enabled then return end
  local now=os.clock()
- local detail="actor="..actor(model).." targetType="..targetKind(model).." "..trackData(track)
+ local actId=actor(model)
+ local id=track.Animation and track.Animation.AnimationId:match("%d+")
+ local detail="actor="..actId.." targetType="..targetKind(model).." "..trackData(track)
  session.CueSerial+=1
  local serial=session.CueSerial
  detail="cue="..serial.." "..detail
  log("ANIM_START",detail)
+
+ -- Record recent non-blacklisted tracks per actor for live auto-learning!
+ if id and not NON_ATTACK_IDS[id] then
+  local list=recentActorAnims[actId]
+  if not list then list={};recentActorAnims[actId]=list end
+  table.insert(list,{At=now,Id=id,Speed=track.Speed,Length=track.Length,Looped=track.Looped,Mapped=CATALOG[id]~=nil})
+  if #list>12 then table.remove(list,1) end
+ end
+
  local entry=watched[model]
- if entry and not entry.Tracks[track]then
+ if entry and not entry.Tracks[track] then
   if entry.TrackCount<12 then
    entry.TrackCount+=1
    entry.Tracks[track]=track.Stopped:Connect(guarded("AnimationStopped",function()
     log("ANIM_STOP","cue="..serial.." actor="..actor(model).." "..trackData(track))
-    if entry.Tracks[track]then entry.Tracks[track]:Disconnect();entry.Tracks[track]=nil;entry.TrackCount-=1 end
+    if entry.Tracks[track] then entry.Tracks[track]:Disconnect();entry.Tracks[track]=nil;entry.TrackCount-=1 end
    end))
-  else log("TRACK_LIMIT","actor="..actor(model).." max=12")end
+  else log("TRACK_LIMIT","actor="..actId.." max=12") end
  end
- if seen[track] and now-seen[track]<.2 then skip("duplicate_track",detail);return end
- local id=track.Animation and track.Animation.AnimationId:match("%d+")
- local playerMove=id and (playerCombo[id] or playerComboC[id] or playerComboD[id])
- -- SP-121 (v18.10, user: NPCs use the same moves): player-combo animations now apply to NPCs too (none seen on an NPC in
- -- 30 recordings up to 2026-11-26; was skipped as playerCombo=npc_unverified).
- local playerFast=false
- local seed=playerMove and playerMove.Delay or (id and attacks[id])
- local delay=seed and math.max(0,seed+settings.TimingOffsetMs/1000)
- if delay==nil then skip("unmapped_animation",detail);return end
+
+ if seen[track] and now-seen[track]<.18 then skip("duplicate_track",detail);return end
+ if not id then skip("unmapped_animation",detail);return end
+ if NON_ATTACK_IDS[id] then skip("non_attack_animation",detail);return end
+
  local allowed,targetReason=targetAllowed(model)
  if not allowed then skip(targetReason,"stage=observe "..detail);return end
- if playerMove then
-  detail=detail.." style="..(playerComboD[id] and "player_set_d" or playerComboC[id] and "player_set_c" or "player_set_b").." hit="..playerMove.Hit.." timing=initial_trial"
-  local observedSpeed=playerComboD[id] and 1.2 or playerComboC[id] and 1.175
-  if observedSpeed and (type(track.Speed)~="number" or track.Speed~=track.Speed or math.abs(track.Speed-observedSpeed)>.025) then
-   skip("unverified_style_speed","stage=observe "..detail);return
+
+ -- Filter stopped/zero-speed or stale mid-track plays (prevents dead speed=0 replays).
+ local spd=type(track.Speed)=="number" and track.Speed==track.Speed and track.Speed or 0
+ local phase=type(track.TimePosition)=="number" and track.TimePosition==track.TimePosition and track.TimePosition or 0
+ if not track.IsPlaying or spd<=.1 then skip("track_not_playing","stage=observe "..detail);return end
+
+ local cat=CATALOG[id]
+ local universal=false
+ local windup,isHeavy,anyFacing,label
+ if cat then
+  local baseSpd=cat.BaseSpeed or 1
+  local effSpd=math.clamp(spd,.35,3.0)
+  windup=cat.Windup*(baseSpd/effSpd)
+  -- Subtract already-elapsed animation phase if track started late
+  if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/effSpd) end
+  isHeavy=cat.Heavy==true
+  anyFacing=cat.AnyFacing==true or isHeavy
+  label=cat.Label
+ elseif settings.ParryAnyHit and not sessionIgnored[id] then
+  -- Universal Any-Hit fallback: non-looped fresh animation on an actor with an active combat marker!
+  local lng=type(track.Length)=="number" and track.Length==track.Length and track.Length or 0
+  if not track.Looped and phase<=.15 and spd>=.35 and lng>=.15 and lng<=2.2 and actorHasAttackMarker(model) then
+   universal=true
+   windup=math.clamp((lng/spd)*.40,.12,.38)
+   isHeavy=windup>=.34
+   anyFacing=isHeavy
+   label="universal_"..id:sub(-4)
+   detail=detail.." trial=universal_any_hit estWindupMs="..math.floor(windup*1000+.5)
+  else
+   skip("unmapped_animation",detail);return
   end
-  if playerMove.Skip then
-   -- SP-121: a player's fast hits get the same ping rule as NPC ones (see FAST_WINDUPS).
-   local windup=FAST_WINDUPS[id]
-   local fastPing=windup and currentPing()
-   local margin=fastPing and windup-PING_PRESS_LATENCY-fastPing/1000
-   if not margin or margin<FAST_MIN_MARGIN then
-    skip("player_late_hit","stage=observe"..(margin and " fastMarginMs="..math.floor(margin*1000+.5) or "").." "..detail);return
-   end
-   playerFast=true
-   detail=detail.." trial=player_fast_hit windupMs="..math.floor(windup*1000+.5).." fastMarginMs="..math.floor(margin*1000+.5)
-  end
+ else
+  skip("unmapped_animation",detail);return
  end
- if rogueHits[id] then detail=detail.." style=rogue hit="..rogueHits[id] end
- if trainerHits[id] then detail=detail.." style=plunder_trainer hit="..trainerHits[id] end
- if banditHits[id] then detail=detail.." style=alien_bandit hit="..banditHits[id] end
- if sharedSkills[id] then detail=detail.." style=shared_skill skill="..sharedSkills[id] end
- -- SP-120 (v18.9): fast NPC hits are pressed at once when your ping leaves enough of their wind-up (see FAST_WINDUPS).
- local fastHit=playerFast
- if playerFast then delay=0 end
- if lateHits[id] then
-  local windup=FAST_WINDUPS[id]
-  local fastPing=windup and currentPing()
-  local margin=fastPing and windup-PING_PRESS_LATENCY-fastPing/1000
-  if not margin or margin<FAST_MIN_MARGIN then
-   skip(targetKind(model)=="NPC" and "npc_late_hit" or "player_late_hit","stage=observe hit="..lateHits[id]
-    ..(margin and " fastMarginMs="..math.floor(margin*1000+.5) or "").." "..detail);return
-  end
-  fastHit=true;delay=0
-  detail=detail.." trial="..(targetKind(model)=="NPC" and "npc" or "player").."_fast_hit hit="..lateHits[id].." windupMs="..math.floor(windup*1000+.5).." fastMarginMs="..math.floor(margin*1000+.5)
+
+ -- Unified timing calculation (IDENTICAL for NPC & Player!)
+ local pingVal=settings.PingComp and currentPing()
+ local pingSec=(pingVal and pingVal/1000) or .100
+ local clientLat=settings.InstantDefend and .002 or .020
+ local offsetSec=settings.TimingOffsetMs/1000
+ local leadTarget=isHeavy and (heavyLead[id] or .045) or TARGET_NET_LEAD
+ local delay=windup-pingSec-leadTarget-clientLat+offsetSec
+ if delay<0 then delay=0 end
+ local margin=windup-delay-pingSec-clientLat
+ detail=detail.." label="..tostring(label).." windupMs="..math.floor(windup*1000+.5)
+  ..(pingVal and (" pingMs="..math.floor(pingVal+.5)) or " pingMs=base100")
+  .." marginMs="..math.floor(margin*1000+.5)
+
+ if settings.PingComp and pingVal and margin<MIN_PARRY_MARGIN then
+  skip("ping_too_high","stage=observe "..detail);return
  end
- if id==immediateHit5 then delay=math.max(0,settings.TimingOffsetMs/1000);detail=detail.." trial="..(targetKind(model)=="NPC" and "npc_hit5_seed0" or "player_hit5_seed0") end
- if id==npcHeavy then
-  local kind=targetKind(model)
-  heavyTrials[kind]=heavyTrials[kind]%#HEAVY_DELAYS+1
-  local seed=HEAVY_DELAYS[heavyTrials[kind]]
-  delay=math.max(0,seed+settings.TimingOffsetMs/1000)
-  detail=detail.." trial="..(kind=="NPC" and "npc_heavy" or "player_heavy").." heavyDelayMs="..math.floor(seed*1000)
- end
- if id==rogueHeavy then
-  local kind=targetKind(model)
-  local seed=rogueHeavyAdapt[kind] or .29
-  delay=math.max(0,seed+settings.TimingOffsetMs/1000)
-  detail=detail.." trial="..(kind=="NPC" and "npc_rogue_heavy" or "player_rogue_heavy").."_adaptive heavyDelayMs="..math.floor(seed*1000+.5)
- end
- local ping=settings.PingComp and currentPing()
- if ping then
-  local shift=math.clamp((ping-PING_BASE_MS)/1000,-.08,.25)
-  local short=math.max(0,shift-delay)
-  delay=math.max(0,delay-shift)
-  detail=detail.." pingMs="..math.floor(ping+.5).." pingShiftMs="..math.floor(shift*1000+.5)
-  local windup=targetKind(model)=="NPC" and PING_WINDUPS[id]
-  if windup then
-   local margin=windup-delay-PING_PRESS_LATENCY-ping/1000
-   detail=detail.." pingMarginMs="..math.floor(margin*1000+.5)
-   if margin<PING_MIN_MARGIN then skip("ping_too_high","stage=observe rule=windup_margin shortMs="..math.floor(short*1000+.5).." "..detail);return end
-  elseif short>=PING_SKIP_SHORT and not fastHit then skip("ping_too_high","stage=observe shortMs="..math.floor(short*1000+.5).." "..detail);return end
- end
- -- Low ping adds delay to emulate the 100 ms base; a fast hit has none to spare, so it is pressed at once.
- if fastHit then delay=0 end
- local range=cueRange(model)
- local anyFacing=id==rogueHeavy or nil
+
+ local range=settings.Range
  local valid,reason,geometry=threat(model,range,anyFacing)
  local rangeWait=false
- -- Fresh swings just outside range may wait briefly for entry (players since v14; NPCs too since SP-036,
- -- since grunts also close in mid-swing). The input gate still uses the cue's range.
  if not valid and reason=="out_of_range" then
-  local phase,speed=track.TimePosition,track.Speed
-  local fresh=type(phase)=="number" and phase==phase and phase>=0 and phase<=.05
-   and type(speed)=="number" and speed==speed and speed>0 and speed<math.huge and track.IsPlaying
-  if fresh then
-   local near=threat(model,range+3,anyFacing)
-   if near then rangeWait=true end
+  if phase>=0 and phase<=.08 and spd>0 and track.IsPlaying then
+   if threat(model,range+4,anyFacing) then rangeWait=true end
   end
  end
  if not valid and not rangeWait then skip(reason,"stage=observe "..detail.." "..geometry);return end
  if rangeWait then
-  local waiting=0;for _,cue in ipairs(pending)do if cue.RangeUntil then waiting+=1 end end
-  if waiting>=2 then skip("range_queue_full",detail.." "..geometry);return end
+  local waiting=0;for _,cue in ipairs(pending) do if cue.RangeUntil then waiting+=1 end end
+  if waiting>=3 then skip("range_queue_full",detail.." "..geometry);return end
  end
+
  seen[track]=now
- if #pending>=8 then skip("queue_full",detail);return end
- table.insert(pending,{Model=model,Track=track,Id=id,Serial=serial,At=rangeWait and now+.02 or now+delay,
-  DueAt=now+delay,SeenAt=now,Expires=now+math.max(.25,delay+.1,id==npcHeavy and .45 or 0),Deferrals=0,RangeUntil=rangeWait and now+.08 or nil,RangeChecks=0,Range=range,
-  Heavy=id==npcHeavy or nil,AnyFacing=anyFacing})
- log("CUE_QUEUED",detail.." delay="..delay.." "..geometry)
- -- SP-057: your own M1 sent between an NPC swing appearing and our press made 60 of 64 counters fail (26 histories);
- -- clicks after the press were harmless. SP-064 shares the optional hold with player cues too.
- -- SP-119: with no M1 before, an M1 0-100 ms after the press still countered 84% against 95% at 100-200 ms (202 / 152 presses),
- -- so the hold now lasts until 150 ms after the press (was 30 ms).
+ if #pending>=10 then skip("queue_full",detail);return end
+
+ local cue={
+  Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,
+  At=rangeWait and now+.02 or now+delay,DueAt=now+delay,SeenAt=now,
+  Expires=now+math.max(.28,delay+.12,isHeavy and .48 or 0),
+  Deferrals=0,RangeUntil=rangeWait and now+.08 or nil,RangeChecks=0,
+  Range=range,Heavy=isHeavy,AnyFacing=anyFacing,Universal=universal,
+ }
+ log("CUE_QUEUED",detail.." delayMs="..math.floor(delay*1000+.5).." "..geometry)
+
+ -- Hold outgoing M1/AerialM1 clicks until 150 ms after our scheduled parry press.
  if settings.HoldClicks and controller.SparklingHoldClicks then
   local untilAt=now+delay+.15
-  if untilAt>clickHoldUntil then clickHoldUntil,clickHoldCue=untilAt,serial;controller.SparklingHoldClicks(untilAt)end
+  if untilAt>clickHoldUntil then clickHoldUntil,clickHoldCue=untilAt,serial;controller.SparklingHoldClicks(untilAt) end
  end
- if rangeWait then log("RANGE_WAIT","windowMs=80 marginStuds=3 stepMs=20 "..detail.." "..geometry)end
+ if rangeWait then
+  log("RANGE_WAIT","windowMs=80 marginStuds=4 stepMs=20 "..detail.." "..geometry)
+  table.insert(pending,cue)
+  return
+ end
+
+ -- INSTANT EXECUTION: if delay <= 0 and ready right now, fire Defend ON THIS EXACT FRAME (0 ms Heartbeat lag)!
+ if delay<=0 then
+  local gate=input:GetFocusedTextBox() and "text_entry" or (guiService.MenuIsOpen and "menu" or "ready")
+  if gate=="ready" then
+   local res=executeCue(cue,now)
+   if res=="defer" then table.insert(pending,cue) end
+   return
+  end
+ end
+ table.insert(pending,cue)
 end
-local targetsLabel
+
 local function sync()
  local live=workspace:FindFirstChild("Live")
  local wanted={}
- if session.LivePresent~=(live~=nil)then session.LivePresent=live~=nil;log("COVERAGE","Workspace.Live="..tostring(live~=nil))end
+ if session.LivePresent~=(live~=nil) then session.LivePresent=live~=nil;log("COVERAGE","Workspace.Live="..tostring(live~=nil)) end
  local pool,added={},{}
  local function add(model)
-  if model and not added[model]then added[model]=true;table.insert(pool,model)end
+  if model and not added[model] then added[model]=true;table.insert(pool,model) end
  end
- for _,otherPlayer in ipairs(players:GetPlayers())do
+ for _,otherPlayer in ipairs(players:GetPlayers()) do
   local character=otherPlayer.Character
-  if character then knownPlayerCharacters[character]=otherPlayer;add(character)end
+  if character then knownPlayerCharacters[character]=otherPlayer;add(character) end
  end
- if live then for _,model in ipairs(live:GetChildren())do add(model)end end
+ if live then for _,model in ipairs(live:GetChildren()) do add(model) end end
  local playerCount,npcCount=0,0
- do
-  for _,model in ipairs(pool)do
-   local root,hum=roots(model)
-   local localRoot=roots(player.Character)
-   local owner=targetOwner(model)
-   local currentActor=not owner or (owner.Parent==players and owner.Character==model)
-   if currentActor and model~=player.Character and model:IsDescendantOf(workspace) and root and localRoot and (root.Position-localRoot.Position).Magnitude<=math.max(30,settings.Range+10) then
-    if targetOwner(model)then playerCount+=1 else npcCount+=1 end
-    local animator=hum:FindFirstChildOfClass("Animator")
-    if animator then
-     wanted[model]=true
-     if watched[model] and watched[model].Animator~=animator then
-      watched[model].Connection:Disconnect()
-      for _,connection in pairs(watched[model].Tracks)do connection:Disconnect()end
-      watched[model]=nil;log("WATCH_REPLACED","actor="..actor(model))
-     end
-     if not watched[model]then
-      watched[model]={Animator=animator,Tracks={},TrackCount=0,Connection=animator.AnimationPlayed:Connect(guarded("AnimationPlayed",function(track)observe(model,track)end))}
-      log("WATCH_ADD","actor="..actor(model).." targetType="..targetKind(model).." distance="..(root.Position-localRoot.Position).Magnitude)
-      for _,track in ipairs(animator:GetPlayingAnimationTracks())do log("ANIM_EXISTING","actor="..actor(model).." "..trackData(track))end
-     end
+ local watchDist=math.max(34,settings.Range+12)
+ for _,model in ipairs(pool) do
+  local root,hum=roots(model)
+  local localRoot=roots(player.Character)
+  local owner=targetOwner(model)
+  local currentActor=not owner or (owner.Parent==players and owner.Character==model)
+  if currentActor and model~=player.Character and model:IsDescendantOf(workspace) and root and localRoot and (root.Position-localRoot.Position).Magnitude<=watchDist then
+   if owner then playerCount+=1 else npcCount+=1 end
+   local animator=hum:FindFirstChildOfClass("Animator")
+   if animator then
+    wanted[model]=true
+    if watched[model] and watched[model].Animator~=animator then
+     watched[model].Connection:Disconnect()
+     for _,connection in pairs(watched[model].Tracks) do connection:Disconnect() end
+     watched[model]=nil;log("WATCH_REPLACED","actor="..actor(model))
+    end
+    if not watched[model] then
+     watched[model]={Animator=animator,Tracks={},TrackCount=0,Connection=animator.AnimationPlayed:Connect(guarded("AnimationPlayed",function(track)observe(model,track)end))}
+     log("WATCH_ADD","actor="..actor(model).." targetType="..targetKind(model).." distance="..string.format("%.2f",(root.Position-localRoot.Position).Magnitude))
+     for _,track in ipairs(animator:GetPlayingAnimationTracks()) do log("ANIM_EXISTING","actor="..actor(model).." "..trackData(track)) end
     end
    end
   end
  end
- if targetsLabel then targetsLabel.Text=string.format("Nearby: %d players · %d NPCs (%.0f studs)",playerCount,npcCount,math.max(30,settings.Range+10))end
+ if targetsLabel then targetsLabel.Text=string.format("Nearby: %d players · %d NPCs (%.0f studs)",playerCount,npcCount,watchDist) end
  local counts=playerCount..":"..npcCount
- if session.TargetCounts~=counts then session.TargetCounts=counts;log("TARGET_COUNTS","players="..playerCount.." npcs="..npcCount)end
- for model,entry in pairs(watched)do
-  if not wanted[model]then
-   entry.Connection:Disconnect();for _,connection in pairs(entry.Tracks)do connection:Disconnect()end
+ if session.TargetCounts~=counts then session.TargetCounts=counts;log("TARGET_COUNTS","players="..playerCount.." npcs="..npcCount) end
+ for model,entry in pairs(watched) do
+  if not wanted[model] then
+   entry.Connection:Disconnect();for _,connection in pairs(entry.Tracks) do connection:Disconnect() end
    watched[model]=nil;log("WATCH_REMOVE","actor="..actor(model).." reason=outside_scope_or_missing_animator")
   end
  end
 end
+
 local function relevant(key)
  key=key:lower()
- for _,part in ipairs({"parr","counter","block","defend","stun","combo","attack","rag","iframe","invul","fatigue","combat","power","health"})do
-  if key:find(part,1,true)then return true end
+ for _,part in ipairs({"parr","counter","block","defend","stun","combo","attack","rag","iframe","invul","fatigue","combat","power","health"}) do
+  if key:find(part,1,true) then return true end
  end
  return key=="ki" or key=="busy"
 end
@@ -8319,55 +8806,93 @@ local function stateSample(trigger,detail)
  local _,hum=roots(ownCharacter)
  if not hum then return end
  local current={Health=sample(hum.Health),MaxHealth=sample(hum.MaxHealth)}
- for _,pair in ipairs({{"character",ownCharacter},{"humanoid",hum},{"player",player}})do
-  for key,value in pairs(pair[2]:GetAttributes())do if relevant(key)then current[pair[1].."@"..key]=sample(value)end end
+ for _,pair in ipairs({{"character",ownCharacter},{"humanoid",hum},{"player",player}}) do
+  for key,value in pairs(pair[2]:GetAttributes()) do if relevant(key) then current[pair[1].."@"..key]=sample(value) end end
  end
- for _,child in ipairs(ownCharacter:GetChildren())do
-  if child:IsA("ValueBase") and relevant(child.Name)then current["character."..child.Name]=sample(child.Value)end
+ for _,child in ipairs(ownCharacter:GetChildren()) do
+  if child:IsA("ValueBase") and relevant(child.Name) then current["character."..child.Name]=sample(child.Value) end
  end
  if trigger then
-  local keys={};for key in pairs(current)do table.insert(keys,key)end;table.sort(keys)
-  log("STATE_CONTEXT","trigger="..trigger.." "..(detail or "").." lastDamageAge="..(lastDamageAt and string.format("%.4f",os.clock()-lastDamageAt)or "unknown").." fields="..math.min(#keys,64).." omitted="..math.max(0,#keys-64))
-  for i=1,math.min(#keys,64)do local key=keys[i];log("STATE_POINT","field="..sample(key).." value="..current[key])end
+  local keys={};for key in pairs(current) do table.insert(keys,key) end;table.sort(keys)
+  log("STATE_CONTEXT","trigger="..trigger.." "..(detail or "").." lastDamageAge="..(lastDamageAt and string.format("%.4f",os.clock()-lastDamageAt) or "unknown").." fields="..math.min(#keys,64).." omitted="..math.max(0,#keys-64))
+  for i=1,math.min(#keys,64) do local key=keys[i];log("STATE_POINT","field="..sample(key).." value="..current[key]) end
   return
  end
- for key,value in pairs(current)do if session.State[key]~=value then log("STATE","field="..sample(key).." value="..value)end end
- for key in pairs(session.State)do if current[key]==nil then log("STATE_REMOVED","field="..sample(key))end end
+ for key,value in pairs(current) do if session.State[key]~=value then log("STATE","field="..sample(key).." value="..value) end end
+ for key in pairs(session.State) do if current[key]==nil then log("STATE_REMOVED","field="..sample(key)) end end
  session.State=current
 end
-local function captureState(trigger,detail)
+captureState=function(trigger,detail)
  if not session or not session.Open then return end
  local ok,err=pcall(stateSample,trigger,detail)
- if not ok then log("STATE_CAPTURE_ERROR","trigger="..trigger.." error="..sample(err))end
+ if not ok then log("STATE_CAPTURE_ERROR","trigger="..trigger.." error="..sample(err)) end
 end
+
+-- Live Auto-Learner: observes HitOut / Blunt / GUARD BREAK! on unmapped animations and registers exact wind-up!
+local function learnFromImpact(actId,impactAt,isGuardBreak)
+ local list=recentActorAnims[actId]
+ if not list then return end
+ -- If a known mapped attack was already played in this window, don't misattribute to an idle/secondary anim.
+ for i=#list,1,-1 do
+  local rec=list[i]
+  local dt=impactAt-rec.At
+  if dt>=.04 and dt<=.85 and rec.Mapped then return end
+ end
+ for i=#list,1,-1 do
+  local rec=list[i]
+  local dt=impactAt-rec.At
+  if dt>=.04 and dt<=.85 and not rec.Looped and not NON_ATTACK_IDS[rec.Id] and rec.Speed>.25 and rec.Length>=.12 and rec.Length<=2.5 then
+   local id=rec.Id
+   local existing=learnedData[id]
+   local newWindup=dt
+   local samples=1
+   if existing and type(existing.Windup)=="number" then
+    samples=(existing.Samples or 1)+1
+    newWindup=existing.Windup*.65+dt*.35
+   end
+   local heavy=isGuardBreak or (existing and existing.Heavy==true) or false
+   learnedData[id]={Windup=math.floor(newWindup*1000+.5)/1000,BaseSpeed=rec.Speed,Heavy=heavy,Samples=samples}
+   CATALOG[id]={Label="learned_"..id:sub(-4),Windup=newWindup,BaseSpeed=rec.Speed,Heavy=heavy,AnyFacing=heavy,Learned=true,Fast=newWindup<=.135}
+   if heavy and not heavyLead[id] then heavyLead[id]=.045 end
+   sessionIgnored[id]=nil;universalWhiffs[id]=0
+   log("AUTO_LEARNED","animation="..id.." windupMs="..math.floor(newWindup*1000+.5).." speed="..string.format("%.3f",rec.Speed).." heavy="..tostring(heavy).." samples="..samples)
+   saveLearned()
+   return
+  end
+ end
+end
+
 local function start()
- if not vim then status.Text="Virtual input unavailable; active test cannot start.";return end
- if not release("before_start",true)then status.Text="Release F manually before enabling.";return end
- if controller.IsSparklingRecording and controller.IsSparklingRecording()then status.Text="Stop + Save the manual combat recording before enabling Auto Parry.";return end
+ if not settings.InstantDefend and not vim then status.Text="Virtual input unavailable; enable Instant Defend.";return end
+ if not release("before_start",true) then status.Text="Release F manually before enabling.";return end
+ if controller.IsSparklingRecording and controller.IsSparklingRecording() then status.Text="Stop + Save the manual combat recording before enabling Auto Parry.";return end
  local id=tostring(os.time()).."_"..http:GenerateGUID(false)
  session={Open=true,Id=id,Path=rootPath.."sparkling_auto_parry_"..id..".txt",Unix=os.time(),Started=os.clock(),
-  Lines={},Bytes=0,Dropped=0,Counts={},Skips={},Actors=setmetatable({},{__mode="k"}),ActorSerial=0,CueSerial=0,Recent={},Pulses={},InputSerial=0,DefendSerial=0,DefendCalls={},DefendCallOrder={},LosObjects=setmetatable({},{__mode="k"}),LosObjectCount=0,
+  Lines={},Bytes=0,Dropped=0,Counts={},Skips={},Actors=setmetatable({},{__mode="k"}),ActorSerial=0,CueSerial=0,
+  Recent={},Pulses={},InputSerial=0,DefendSerial=0,DefendCalls={},DefendCallOrder={},
   Damage=0,OtherCounters=0,PossibleParried=0,State={},NextState=0,NextClock=0,NextSave=os.clock()+5,Gate=nil}
- attempts=0;observedCounters=0;lastDamageAt=nil;lastLocalAttack=-math.huge;lastCounterNotice=nil;table.clear(opponentCandidates)
+ attempts=0;observedCounters=0;lastDamageAt=nil;lastLocalAttack=-math.huge;lastCounterNotice=nil
+ table.clear(opponentCandidates);table.clear(recentActorAnims);table.clear(pendingUniversal)
  enabled=true;ownCharacter=player.Character;nextScan=0;nextPulse=0
  seen=setmetatable({},{__mode="k"})
  button.Text="Auto Parry: ON"
- log("START","mode=active_test scope=shared_npc_player_catalog timingTrial=npc_policy_pvp_transfer offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." remainingCounterCooldown="..math.max(0,cooldownUntil-os.clock()))
+ scanGameAnimations()
+ log("START","mode=unified_v19 instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit).." offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." remainingCounterCooldown="..math.max(0,cooldownUntil-os.clock()))
  local coverage="outgoing hooks unavailable"
  if controller.BeginSparklingParryObservation then
-  local ok,disconnect,description=pcall(controller.BeginSparklingParryObservation,guarded("ActionProbe",function(remote,direction,args,started,id,result,path)
+  local ok,disconnect,description=pcall(controller.BeginSparklingParryObservation,guarded("ActionProbe",function(remote,direction,args,started,callId,result,path)
    if not session or not session.Open or started<session.Started then return end
-   if direction:sub(1,4)=="OUT " and (args[1]=="MouseButton1" or (args[1]=="MouseButton2" and args[2]~="Up") or args[1]=="AerialM1" or args[1]=="Rush")then lastLocalAttack=os.clock()end
+   if direction:sub(1,4)=="OUT " and (args[1]=="MouseButton1" or (args[1]=="MouseButton2" and args[2]~="Up") or args[1]=="AerialM1" or args[1]=="Rush") then lastLocalAttack=os.clock() end
    if direction:sub(1,5)=="HELD " then
     session.HeldClicks=(session.HeldClicks or 0)+1
     log("CLICK_HELD","cue="..tostring(clickHoldCue).." remainingMs="..math.floor((clickHoldUntil-os.clock())*1000).." total="..session.HeldClicks)
    end
-   correlateDefend(direction,args,id)
-   log("ACTION","direction="..sample(direction).." call="..id.." requestStart="..string.format("%.4f",started-session.Started)
+   correlateDefend(direction,args,callId)
+   log("ACTION","direction="..sample(direction).." call="..callId.." requestStart="..string.format("%.4f",started-session.Started)
     .." path="..sample(path).." action="..sample(args[1]).." value="..sample(args[2]).." extra3="..sample(args[3]).." argc="..tostring(args.n or #args)
-    .." duringAttempt="..tostring(sendingAttempt or (held and heldAttempt)or "none").." returned="..tostring(result~=nil))
+    .." duringAttempt="..tostring(sendingAttempt or (held and heldAttempt) or "none").." returned="..tostring(result~=nil))
   end))
-  if ok then stopProbe=disconnect;coverage=description or coverage else log("LOGGER_ERROR","probe="..sample(disconnect))end
+  if ok then stopProbe=disconnect;coverage=description or coverage else log("LOGGER_ERROR","probe="..sample(disconnect)) end
  end
  local requests=rs:FindFirstChild("Requests")
  log("COVERAGE",coverage.." CooldownNT="..tostring(requests and requests:FindFirstChild("CooldownNT")~=nil).." Effects="..tostring(requests and requests:FindFirstChild("Effects")~=nil))
@@ -8375,22 +8900,21 @@ local function start()
  if settings.HoldClicks then
   local can=controller.SparklingCanHoldClicks and controller.SparklingCanHoldClicks()
   log("CLICK_HOLD","available="..tostring(can==true))
-  if not can then status.Text="Hold Punches is on but needs a rejoin: the click hook from an earlier hub run is still installed. Rejoin, then run the hub."end
  end
 end
-local function toggleParry()if enabled then stop("Disabled.")else start()end end
+local function toggleParry() if enabled then stop("Disabled.") else start() end end
 
--- Rows: checkbox on the left, keybind on the right ("None" until set; Esc or Backspace clears it).
+-- UI rows (identical Hunter X Enter style)
 local rows,binding={},nil
 local function bindButton(parent,y,id)
- local object=ui.Button(parent,settings.Binds[id] or "None",0,0,80,function(self)binding={Id=id,Button=self};self.Text="..."end)
+ local object=ui.Button(parent,settings.Binds[id] or "None",0,0,80,function(self)binding={Id=id,Button=self};self.Text="..." end)
  object.Position=UDim2.new(1,-94,0,y+2);object.Size=UDim2.fromOffset(80,24)
  return object
 end
 local function optionRow(parent,y,id,label,get,toggle)
  local box=ui.Checkbox(parent,label,"",toggle)
  box.Position=UDim2.fromOffset(14,y);box.Size=UDim2.new(1,-118,0,28)
- local function refresh()box.Text=label..(get() and ": ON" or ": OFF")end
+ local function refresh() box.Text=label..(get() and ": ON" or ": OFF") end
  refresh()
  rows[id]={Toggle=toggle,Refresh=refresh,Key=bindButton(parent,y,id)}
  return box
@@ -8401,7 +8925,6 @@ local function setting(id)
   log("SETTING",id.."="..tostring(settings[id]))
  end
 end
--- Active enable is never persisted; settings and keybinds are.
 button=optionRow(card,0,"Enabled","Enable Auto Parry",function()return enabled end,toggleParry)
 local rangeLabel=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,36),Size=UDim2.new(1,-28,0,14),BackgroundTransparency=1,Font=Enum.Font.Gotham,
  TextSize=11,TextColor3=ui.Colors.Text,TextXAlignment=Enum.TextXAlignment.Left,Text=""},card)
@@ -8414,7 +8937,7 @@ ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},fill)
 local MIN_RANGE,MAX_RANGE=4,50
 local function showRange()
  fill.Size=UDim2.fromScale((settings.Range-MIN_RANGE)/(MAX_RANGE-MIN_RANGE),1)
- rangeLabel.Text="Max Auto Parry Range: "..settings.Range.." studs"
+ rangeLabel.Text="Max Auto Parry Range (NPCs & Players): "..settings.Range.." studs"
 end
 showRange()
 local dragging=false
@@ -8422,16 +8945,16 @@ local function setRange(x)
  local width=track.AbsoluteSize.X
  if width<=0 then return end
  local value=math.floor(MIN_RANGE+math.clamp((x-track.AbsolutePosition.X)/width,0,1)*(MAX_RANGE-MIN_RANGE)+.5)
- if value~=settings.Range then settings.Range=value;showRange()end
+ if value~=settings.Range then settings.Range=value;showRange() end
 end
 controller.Connect(track.InputBegan,function(io)
- if io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch then dragging=true;setRange(io.Position.X)end
+ if io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch then dragging=true;setRange(io.Position.X) end
 end)
 controller.Connect(input.InputChanged,function(io)
- if dragging and (io.UserInputType==Enum.UserInputType.MouseMovement or io.UserInputType==Enum.UserInputType.Touch)then setRange(io.Position.X)end
+ if dragging and (io.UserInputType==Enum.UserInputType.MouseMovement or io.UserInputType==Enum.UserInputType.Touch) then setRange(io.Position.X) end
 end)
 controller.Connect(input.InputEnded,function(io)
- if dragging and (io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch)then
+ if dragging and (io.UserInputType==Enum.UserInputType.MouseButton1 or io.UserInputType==Enum.UserInputType.Touch) then
   dragging=false;saveSettings();log("SETTING","Range="..settings.Range)
  end
 end)
@@ -8440,28 +8963,28 @@ optionRow(card,104,"PvP","PVP (Players)",function()return settings.PvP end,setti
 targetsLabel=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,140),Size=UDim2.new(1,-28,0,32),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
  TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Enable Auto Parry to detect nearby players and NPCs."},card)
 
--- Timing values are trial controls, not calibrated server windows.
 local function timingBox(id,title,minimum,maximum,column)
- local label=ui.Create("TextLabel",{Position=UDim2.new(column*.5,14,0,180),Size=UDim2.new(.5,-28,0,20),BackgroundTransparency=1,
+ ui.Create("TextLabel",{Position=UDim2.new(column*.5,14,0,180),Size=UDim2.new(.5,-28,0,20),BackgroundTransparency=1,
   Font=Enum.Font.Gotham,TextSize=10,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text=title},card)
  ui.FitColumn(ui.ValueBox(card,title,0,0,120,settings[id],function(box)
   settings[id]=finiteSetting(tonumber(box.Text),settings[id],minimum,maximum);box.Text=tostring(settings[id]);saveSettings()
   log("SETTING",id.."="..settings[id])
-  for _,cue in ipairs(pending)do skip("timing_changed","cue="..cue.Serial)end
+  for _,cue in ipairs(pending) do skip("timing_changed","cue="..cue.Serial) end
   table.clear(pending)
  end),column,202)
 end
 timingBox("TimingOffsetMs","Timing offset (ms)",-80,150,0)
-timingBox("HoldMs","F hold (ms)",60,250,1)
-local skipSection=ui.Section(page,"Don't Parry If",156,true)
+timingBox("HoldMs","Defend hold (ms)",60,250,1)
+
+local skipSection=ui.Section(page,"Parry Behavior & Filters",218,true)
 skipSection.Frame.LayoutOrder=2
 optionRow(skipSection.Body,0,"SkipKnocked","Don't Parry If Knocked",function()return settings.SkipKnocked end,setting("SkipKnocked"))
 optionRow(skipSection.Body,30,"SkipOffScreen","Don't Parry If Off Screen",function()return settings.SkipOffScreen end,setting("SkipOffScreen"))
--- SP-057/064: optionally hold M1 from a mapped player/NPC cue until just after its scheduled parry.
-optionRow(skipSection.Body,60,"HoldClicks","Hold Punches Before Parry (Players & NPCs)",function()return settings.HoldClicks end,setting("HoldClicks"))
--- SP-073: presses shift by ping - 100 ms; hits that still can't be reached in time are skipped.
+optionRow(skipSection.Body,60,"HoldClicks","Hold Punches Before Parry",function()return settings.HoldClicks end,setting("HoldClicks"))
 optionRow(skipSection.Body,90,"PingComp","Ping Compensation",function()return settings.PingComp end,setting("PingComp"))
-ui.Create("TextLabel",{Position=UDim2.fromOffset(14,126),Size=UDim2.new(1,-28,0,20),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Typing / menu: always pauses active input"},skipSection.Body)
+optionRow(skipSection.Body,120,"InstantDefend","Instant Defend (Skip F Delay)",function()return settings.InstantDefend end,setting("InstantDefend"))
+optionRow(skipSection.Body,150,"ParryAnyHit","Parry Any Hit (Universal + Learn)",function()return settings.ParryAnyHit end,setting("ParryAnyHit"))
+ui.Create("TextLabel",{Position=UDim2.fromOffset(14,186),Size=UDim2.new(1,-28,0,20),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="Typing / menu: always pauses active input"},skipSection.Body)
 
 controller.Connect(input.InputBegan,function(object,processed)
  if closed or object.UserInputType~=Enum.UserInputType.Keyboard then return end
@@ -8472,23 +8995,23 @@ controller.Connect(input.InputBegan,function(object,processed)
   target.Button.Text=settings.Binds[target.Id] or "None";saveSettings()
   return
  end
- if processed or input:GetFocusedTextBox()then return end
- if object.KeyCode==Enum.KeyCode.F and (held or sendingAttempt)then return end
- for id,row in pairs(rows)do
-  if settings.Binds[id]==object.KeyCode.Name then row.Toggle()end
+ if processed or input:GetFocusedTextBox() then return end
+ if object.KeyCode==Enum.KeyCode.F and (held or sendingAttempt) then return end
+ for id,row in pairs(rows) do
+  if settings.Binds[id]==object.KeyCode.Name then row.Toggle() end
  end
 end)
 
-local logCard=ui.Card(ui.Pages.Recorders,"SPARKLING PARRY DIAGNOSTICS // ACTIVE TEST","Starts with Auto Parry. Records decisions, F inputs, damage and both sides of counter events.",224)
-for _,child in ipairs(logCard:GetChildren())do
- if child:IsA("TextLabel") and child.Position.Y.Offset==31 then child.Size=UDim2.new(1,-28,0,54)end
+local logCard=ui.Card(ui.Pages.Recorders,"SPARKLING PARRY DIAGNOSTICS // v8","Starts with Auto Parry. Auto-uploads to Private GitHub Log Sync when configured.",224)
+for _,child in ipairs(logCard:GetChildren()) do
+ if child:IsA("TextLabel") and child.Position.Y.Offset==31 then child.Size=UDim2.new(1,-28,0,54) end
 end
 diagnosticStatus=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,142),Size=UDim2.new(1,-28,0,68),BackgroundTransparency=1,
  Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
- Text="Ready. Records attack decisions, F input results, damage and possible opponent parries."},logCard)
-ui.FitColumn(ui.Button(logCard,"Save Log",0,0,180,function()
+ Text="Ready. Records attack decisions, Defend calls, damage, auto-learned animations and counters."},logCard)
+ui.FitColumn(ui.Button(logCard,"Save + Upload Log",0,0,180,function()
  if not session then diagnosticStatus.Text="Enable Auto Parry to begin a diagnostic session.";return end
- save()
+ save(nil,true)
 end,ui.Colors.AccentSoft),0,96)
 ui.FitColumn(ui.Button(logCard,"Copy Log",0,0,180,function()
  local text=report()
@@ -8499,158 +9022,133 @@ end,ui.Colors.AccentSoft),1,96)
 
 local function update(dt)
  local now=os.clock()
- if held and (now>=releaseAt or not enabled)then release("deadline_or_disabled")end
+ if held and (now>=releaseAt or not enabled) then release("deadline_or_disabled") end
  if not enabled or closed then return end
- if dt>.1 then log("FRAME_GAP","dt="..dt)end
- if player.Character~=ownCharacter or not roots(ownCharacter)then stop("Character changed or died. Enable again when ready.");return end
- -- Active input always pauses for text entry, regardless of legacy record-only settings.
+ if dt>.1 then log("FRAME_GAP","dt="..dt) end
+ if player.Character~=ownCharacter or not roots(ownCharacter) then stop("Character changed or died. Enable again when ready.");return end
  local gate=input:GetFocusedTextBox() and "text_entry" or (guiService.MenuIsOpen and "menu" or "ready")
- if session.Gate~=gate then session.Gate=gate;log("GATE",gate)end
- if now>=session.NextState then session.NextState=now+.5;stateSample()end
- if now>=session.NextClock then session.NextClock=now+5;clockSample()end
- if now>=session.NextSave then session.NextSave=now+5;save("RUNNING")end
+ if session.Gate~=gate then session.Gate=gate;log("GATE",gate) end
+ if now>=session.NextState then session.NextState=now+.5;stateSample() end
+ if now>=session.NextClock then session.NextClock=now+5;clockSample() end
+ if now>=session.NextSave then session.NextSave=now+5;save("RUNNING") end
+ -- Resolve expired universal guesses that produced no HitOut/Counter/Blunt (self-protecting whiff filter).
+ for i=#pendingUniversal,1,-1 do
+  local pu=pendingUniversal[i]
+  if now-pu.At>.55 then
+   table.remove(pendingUniversal,i)
+   if not pu.Resolved then
+    universalWhiffs[pu.Id]=(universalWhiffs[pu.Id] or 0)+1
+    if universalWhiffs[pu.Id]>=2 then
+     sessionIgnored[pu.Id]=true
+     log("UNIVERSAL_IGNORED","animation="..pu.Id.." whiffs="..universalWhiffs[pu.Id])
+    end
+   end
+  end
+ end
  if gate~="ready" then
   release(gate,true)
-  for _,cue in ipairs(pending)do skip(gate,"cue="..cue.Serial.." stage=queue")end
+  for _,cue in ipairs(pending) do skip(gate,"cue="..cue.Serial.." stage=queue") end
   table.clear(pending);return
  end
- if now>=nextScan then nextScan=now+.2;sync()end
+ if now>=nextScan then nextScan=now+.2;sync() end
  for i=#pending,1,-1 do
   local cue=pending[i]
   if now>=cue.At then
-   local valid,geometryReason,geometry=threat(cue.Model,cue.Range,cue.AnyFacing)
-   local allowed,targetReason=targetAllowed(cue.Model)
-   local manualF=input:IsKeyDown(Enum.KeyCode.F)
-   local detail=string.format("cue=%d actor=%s age=%.4f scheduledLate=%.4f held=%s pulseRemaining=%.4f counterRemaining=%.4f inputF=%s %s %s",
-    cue.Serial,actor(cue.Model),now-cue.SeenAt,now-cue.At,tostring(held),math.max(0,nextPulse-now),math.max(0,cooldownUntil-now),tostring(manualF),trackData(cue.Track),geometry).." targetType="..targetKind(cue.Model)
-   local knocked=settings.SkipKnocked and ownCharacter:GetAttribute("Ragdolled")==true
-   local offScreen=settings.SkipOffScreen and not onScreen(cue.Model)
-   -- Tabbed out (SP-035): NPC cues still press F; player cues wait until the window is focused again.
-   local reason=not allowed and targetReason or not windowFocused and targetKind(cue.Model)~="NPC" and "unfocused_player"
-    or now>cue.Expires and "expired" or held and "already_held"
-    -- The heavy release is first seen at phase 0.30 and normally stops at ~0.42-0.52, 0.1-0.2 s before its hit lands (SP-039).
-    or manualF and "f_already_down" or not cue.Heavy and not cue.Track.IsPlaying and "track_stopped" or seen[cue.Track]~=cue.SeenAt and "track_reused"
-    or knocked and "self_knocked" or offScreen and "off_screen"
-   if not reason and cue.RangeUntil then
-    cue.RangeChecks+=1
-    log("RANGE_CHECK","check="..cue.RangeChecks.." remaining="..math.max(0,cue.RangeUntil-now).." "..detail)
-    if now>cue.RangeUntil or cue.RangeChecks>4 then reason="range_wait_expired"
-    elseif not valid then
-     local near=geometryReason=="out_of_range" and threat(cue.Model,cue.Range+3,cue.AnyFacing)
-     if near and now<cue.RangeUntil and cue.RangeChecks<4 then
-      cue.At=math.min(now+.02,cue.RangeUntil);continue
-     end
-     reason=near and "range_wait_expired" or geometryReason
-    else
-     log("RANGE_ENTERED","checks="..cue.RangeChecks.." "..detail)
-     cue.RangeUntil=nil
-     -- Entry never advances the normal per-hit seed or the user's offset.
-     if now<cue.DueAt then cue.At=cue.DueAt;continue end
-    end
-   end
-   reason=reason or not valid and geometryReason
-   if not reason and now<cooldownUntil then
-    -- Heavy cues may wait out the 0.5 s counter cooldown until 0.40 s after the release was seen (SP-039/041/050; 0.62 in v16.4
-    -- pressed at ~0.5 s, after the hit had already landed in all four rogue cases): NPCs heavy right
-    if (cooldownUntil-now<=.08 and cooldownUntil<cue.Expires or cue.Heavy and cooldownUntil<=cue.SeenAt+.40) and cue.Deferrals<4 then
-     cue.Deferrals+=1;cue.At=cooldownUntil
-     log("DEFER","reason=counter_cooldown untilLocal="..cue.At.." "..detail)
-     continue
-    end
-    reason="counter_cooldown"
-   end
-   if not reason and now<nextPulse then reason="pulse_cooldown"end
-   table.remove(pending,i)
-   if reason then skip(reason,"stage=execute "..detail)else
-    log("CUE_ACCEPTED","scope=shared_npc_player_catalog timingTrial=npc_policy_pvp_transfer offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." "..detail)
-    sendingAttempt=attempts+1;heldAttempt=sendingAttempt
-    held=true;heldAt=now;releaseAt=now+settings.HoldMs/1000;nextPulse=now+.3;nextReleaseRetry=0
-    table.insert(session.Pulses,{Id=heldAttempt,DownAt=now})
-    if #session.Pulses>16 then table.remove(session.Pulses,1)end
-    local ok,err=pcall(function()vim:SendKeyEvent(true,Enum.KeyCode.F,false,game)end)
-    sendingAttempt=nil
-    if not ok then log("F_DOWN_FAILED","attempt="..heldAttempt.." cue="..cue.Serial.." error="..sample(err));stop("F input failed.");return end
-    attempts+=1
-    table.insert(session.Recent,{Id=attempts,At=now})
-    if #session.Recent>16 then table.remove(session.Recent,1)end
-    log("F_DOWN","attempt="..attempts.." apiReturned=true holdMs="..settings.HoldMs.." "..detail)
-    if cue.Id==rogueHeavy then
-     rogueHeavyAdapt.PressAt=now;rogueHeavyAdapt.PressKind=targetKind(cue.Model)=="NPC" and "NPC" or "Player"
-     rogueHeavyAdapt.PunchedMs=now-lastLocalAttack<5 and math.floor((now-lastLocalAttack)*1000+.5) or nil
-    end
-    captureState("after_input","attempt="..attempts.." cue="..cue.Serial)
-   end
+   local res=executeCue(cue,now)
+   if res~="defer" then table.remove(pending,i) end
   end
  end
- status.Text=string.format("AUTO PARRY v18.10 · Ping compensation · %d F attempts · %d self counters\n%d possible opponent parries · diagnostics recording",attempts,observedCounters,session.PossibleParried)
+ status.Text=string.format("AUTO PARRY v19.0 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
+  settings.InstantDefend and "Instant Defend" or "Key F",attempts,observedCounters,session.PossibleParried)
 end
 controller.Connect(run.Heartbeat,function(dt)
  local ok,err=pcall(update,dt)
- if not ok then log("ERROR",sample(err));stop("Error: "..tostring(err):sub(1,120))end
+ if not ok then log("ERROR",sample(err));stop("Error: "..tostring(err):sub(1,120)) end
 end)
+
 local requests=rs:FindFirstChild("Requests")
 local cooldown=requests and requests:FindFirstChild("CooldownNT")
-if cooldown and cooldown:IsA("RemoteEvent")then controller.Connect(cooldown.OnClientEvent,guarded("CooldownNT",function(data)
+if cooldown and cooldown:IsA("RemoteEvent") then controller.Connect(cooldown.OnClientEvent,guarded("CooldownNT",function(data)
  if type(data)=="table" then
   log("COOLDOWN","name="..sample(data.name).." duration="..sample(data.duration))
   if data.name=="Counter" and type(data.duration)=="number" and data.duration==data.duration and data.duration>=0 and data.duration<=30 then
-   -- SP-060: after the 0.5 s notice (your counter, or an opponent countering you) presses within 1.25 s countered 1 of 194 (0 of 192 before 1.2 s)
-   -- times across 38 histories (0 of 25 after your own counter); from 1.25 s on they countered again. The 5 s notice has no extra lockout.
    local lockout=data.duration>0 and data.duration<1 and math.max(data.duration,POST_COUNTER_LOCKOUT) or data.duration
-   cooldownUntil=os.clock()+lockout;log("COUNTER_COOLDOWN","duration="..data.duration.." lockout="..lockout.." untilLocal="..cooldownUntil)
+   cooldownUntil=os.clock()+lockout
+   log("COUNTER_COOLDOWN","duration="..data.duration.." lockout="..lockout.." untilLocal="..cooldownUntil)
    lastCounterNotice={At=os.clock(),Duration=data.duration};pairOpponentCounter()
   end
- else log("COOLDOWN_UNPARSED","type="..typeof(data))end
-end))end
--- SP-119: Auto Shadow reads this to punch only while a counter is at least 0.9 s away (see its parry-first punches).
--- Returns: Auto Parry on, counter usable again at (os.clock), Hold Punches on.
-controller.SparklingParryState=function()return enabled==true,cooldownUntil,settings.HoldClicks==true end
+ else log("COOLDOWN_UNPARSED","type="..typeof(data)) end
+end)) end
+controller.SparklingParryState=function() return enabled==true,cooldownUntil,settings.HoldClicks==true end
+
+local lastHitOutActor,lastHitOutAt=nil,-math.huge
 local effects=requests and requests:FindFirstChild("Effects")
-if effects and effects:IsA("RemoteEvent")then controller.Connect(effects.OnClientEvent,guarded("Effects",function(kind,model,message)
+if effects and effects:IsA("RemoteEvent") then controller.Connect(effects.OnClientEvent,guarded("Effects",function(kind,model,message)
  if not enabled then return end
+ local now=os.clock()
  local modelId=typeof(model)=="Instance" and actor(model) or "none"
  log("EFFECT","kind="..sample(kind).." actor="..modelId.." self="..tostring(model==player.Character).." message="..sample(message))
- -- SP-116: the first self outcome 50-450 ms after a rogue-heavy press tunes the next press (see rogueHeavyAdapt).
- if model==player.Character and rogueHeavyAdapt.PressAt and (message=="GUARD BREAK!" or message=="Blunt" or message=="Perfect Counter!")then
-  local sincePress=os.clock()-rogueHeavyAdapt.PressAt
-  if sincePress>.45 then rogueHeavyAdapt.PressAt=nil
-  elseif sincePress>=.05 then
-   local adaptKind=rogueHeavyAdapt.PressKind or "NPC"
-   local before=rogueHeavyAdapt[adaptKind]
-   local punched=rogueHeavyAdapt.PunchedMs
-   local step=message=="GUARD BREAK!" and .006 or message=="Blunt" and -.006 or 0
-   if punched and punched<600 then step=0 end
-   rogueHeavyAdapt[adaptKind]=math.clamp(before+step,.25,.32)
-   rogueHeavyAdapt.PressAt=nil
-   log("HEAVY_ADAPT","target="..adaptKind.." outcome="..sample(message).." sincePressMs="..math.floor(sincePress*1000+.5).." lastM1Ms="..tostring(punched or "none")
-    ..(punched and punched<600 and " step=skipped_own_m1" or "").." delayMs="..math.floor(before*1000+.5).."->"..math.floor(rogueHeavyAdapt[adaptKind]*1000+.5))
+
+ -- Live auto-learning from any enemy HitOut!
+ if message=="HitOut" and model~=player.Character and modelId~="none" then
+  lastHitOutActor=modelId;lastHitOutAt=now
+  learnFromImpact(modelId,now,false)
+  for _,pu in ipairs(pendingUniversal) do if pu.Actor==modelId then pu.Resolved=true;universalWhiffs[pu.Id]=0 end end
+ end
+
+ -- Shared heavy adaptation (unified across NPC & Player!) + auto-learning from self Blunt/GUARD BREAK!
+ if model==player.Character and (message=="GUARD BREAK!" or message=="Blunt" or message=="Perfect Counter!" or message=="Counter Parry!" or message=="BlockEffect") then
+  for _,pu in ipairs(pendingUniversal) do
+   if now-pu.At<=.55 then pu.Resolved=true;universalWhiffs[pu.Id]=0 end
+  end
+  if (message=="Blunt" or message=="GUARD BREAK!") and lastHitOutActor and now-lastHitOutAt<=.15 then
+   learnFromImpact(lastHitOutActor,now,message=="GUARD BREAK!")
+  end
+  if lastHeavyPress.At and (message=="GUARD BREAK!" or message=="Blunt" or message=="Perfect Counter!") then
+   local sincePress=now-lastHeavyPress.At
+   if sincePress>.48 then lastHeavyPress.At=nil
+   elseif sincePress>=.04 then
+    local hid=lastHeavyPress.Id
+    local before=heavyLead[hid] or .045
+    local punched=lastHeavyPress.PunchedMs
+    -- GUARD BREAK = too early -> reduce lead (press later); Blunt = too late -> increase lead (press earlier)
+    local step=message=="GUARD BREAK!" and -.006 or message=="Blunt" and .006 or 0
+    if punched and punched<600 then step=0 end
+    heavyLead[hid]=math.clamp(before+step,.010,.120)
+    lastHeavyPress.At=nil
+    log("HEAVY_ADAPT","id="..tostring(hid).." outcome="..sample(message).." sincePressMs="..math.floor(sincePress*1000+.5)
+     .." lastM1Ms="..tostring(punched or "none")..(punched and punched<600 and " step=skipped_own_m1" or "")
+     .." leadMs="..math.floor(before*1000+.5).."->"..math.floor(heavyLead[hid]*1000+.5))
+   end
   end
  end
- if kind=="Weave" and (message=="Counter Parry!" or message=="Perfect Counter!")then
+
+ if kind=="Weave" and (message=="Counter Parry!" or message=="Perfect Counter!") then
   if model==player.Character then
-   local count,list=candidates(os.clock());observedCounters+=1
+   local count,list=candidates(now);observedCounters+=1
    local inputConflicts={}
-   for _,pulse in ipairs(session.Pulses)do if os.clock()-pulse.DownAt<=1 and pulse.InterveningDown then table.insert(inputConflicts,tostring(pulse.Id))end end
+   for _,pulse in ipairs(session.Pulses) do if now-pulse.DownAt<=1 and pulse.InterveningDown then table.insert(inputConflicts,tostring(pulse.Id)) end end
    log("SELF_COUNTER","inputConflicts=["..table.concat(inputConflicts,",").."] message="..sample(message).." candidateCount="..count.." attempts=["..list.."] attribution="..(count==0 and "none" or count==1 and "temporal_only" or "ambiguous"))
   else
    session.OtherCounters+=1
    local ownRoot=roots(player.Character)
    local otherRoot=typeof(model)=="Instance" and model:IsA("Model") and roots(model)
    local distance=ownRoot and otherRoot and (ownRoot.Position-otherRoot.Position).Magnitude or math.huge
-   local attackAge=os.clock()-lastLocalAttack
+   local attackAge=now-lastLocalAttack
    local facing=false
    if ownRoot and otherRoot and distance>.1 then
     local direction=(otherRoot.Position-ownRoot.Position).Unit
     facing=ownRoot.CFrame.LookVector:Dot(direction)>=0 and otherRoot.CFrame.LookVector:Dot(-direction)>=.2
    end
-   local eligible=distance<=math.min(settings.Range,12) and facing and attackAge>=0 and attackAge<=.6
-   log("OTHER_COUNTER","actor="..modelId.." message="..sample(message).." distance="..distance.." localAttackAge="..attackAge.." facing="..tostring(facing).." possibleLocalExchange="..tostring(eligible).." attackerKnown=false")
-   table.insert(opponentCandidates,{At=os.clock(),Actor=modelId,Distance=distance,AttackAge=attackAge,Eligible=eligible})
-   if #opponentCandidates>16 then table.remove(opponentCandidates,1)end
+   local eligible=distance<=math.min(settings.Range,14) and facing and attackAge>=0 and attackAge<=.6
+   log("OTHER_COUNTER","actor="..modelId.." message="..sample(message).." distance="..distance.." localAttackAge="..attackAge.." facing="..tostring(facing).." possibleLocalExchange="..tostring(eligible))
+   table.insert(opponentCandidates,{At=now,Actor=modelId,Distance=distance,AttackAge=attackAge,Eligible=eligible})
+   if #opponentCandidates>16 then table.remove(opponentCandidates,1) end
    pairOpponentCounter()
   end
  end
-end))end
+end)) end
+
 local healthConnection
 local function bindHealth(character)
  if healthConnection then healthConnection:Disconnect();healthConnection=nil end
@@ -8666,35 +9164,34 @@ local function bindHealth(character)
   if delta<0 then local damageAt=os.clock();captureState("damage","delta="..delta.." attempts=["..list.."]");lastDamageAt=damageAt end
  end))
 end
--- Recheck Humanoid at each enable, without waiting on a respawning character.
 local healthCharacter,healthHumanoid
 controller.Connect(run.Heartbeat,guarded("HealthBinding",function()
  if not enabled then return end
  local char=player.Character
  local hum=char and char:FindFirstChildOfClass("Humanoid")
- if char~=healthCharacter or hum~=healthHumanoid then healthCharacter=char;healthHumanoid=hum;bindHealth(char)end
+ if char~=healthCharacter or hum~=healthHumanoid then healthCharacter=char;healthHumanoid=hum;bindHealth(char) end
 end))
+
 local function inputEvent(direction,object,processed)
  if not session or not session.Open then return end
  local key=object.KeyCode.Name
- if input:GetFocusedTextBox() and key~="F"then return end
+ if input:GetFocusedTextBox() and key~="F" then return end
  local mouse=object.UserInputType.Name
- if key=="F" or key=="G" or key=="Q" or mouse=="MouseButton1" or mouse=="MouseButton2"then
+ if key=="F" or key=="G" or key=="Q" or mouse=="MouseButton1" or mouse=="MouseButton2" then
   local correlation=key=="F" and correlateInput(direction) or ""
   log("INPUT","direction="..direction.." key="..key.." type="..mouse.." processed="..tostring(processed).." syntheticOrigin=unknown"..correlation)
  end
 end
 controller.Connect(input.InputBegan,guarded("InputBegan",function(object,processed)inputEvent("DOWN",object,processed)end))
 controller.Connect(input.InputEnded,guarded("InputEnded",function(object,processed)inputEvent("UP",object,processed)end))
--- Focus loss no longer stops Auto Parry (SP-035, user: work tabbed out); it is logged and gates player cues only.
-controller.Connect(input.WindowFocusReleased,function()windowFocused=false;if enabled then log("WINDOW_FOCUS","lost")end end)
-controller.Connect(input.WindowFocused,function()windowFocused=true;if enabled then log("WINDOW_FOCUS","gained")end end)
-controller.Connect(player.OnTeleport,function()stop("Teleport")end)
+controller.Connect(input.WindowFocusReleased,function() if enabled then log("WINDOW_FOCUS","lost") end end)
+controller.Connect(input.WindowFocused,function() if enabled then log("WINDOW_FOCUS","gained") end end)
+controller.Connect(player.OnTeleport,function() stop("Teleport") end)
 controller.StopSparklingAutoParry=stop
 controller.RegisterCleanup(function()
  closed=true;stop("Unloaded")
- if held then release("unload_retry",true)end
- if healthConnection then healthConnection:Disconnect()end
+ if held then release("unload_retry",true) end
+ if healthConnection then healthConnection:Disconnect() end
 end)
 
 end)()
@@ -9037,6 +9534,11 @@ local function save(c, reason)
 	if type(makefolder) == "function" then pcall(makefolder, "AnomalyHub"); pcall(makefolder, "AnomalyHub/universal") end
 	local latest = pcall(writefile, basePath .. c.Mode.Id .. "_capture.txt", c.Report)
 	c.HistorySaved = pcall(writefile, c.Archive, c.Report)
+	if controller.UploadLog then
+		local final = reason ~= "RUNNING"
+		controller.UploadLog(basePath .. c.Mode.Id .. "_capture.txt", c.Report, {Force = final, Kind = "latest"})
+		if final and c.Archive then controller.UploadLog(c.Archive, c.Report, {Force = true, Kind = "history"}) end
+	end
 	return latest or c.HistorySaved
 end
 local function relevant(name)

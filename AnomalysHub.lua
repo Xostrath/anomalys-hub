@@ -3696,7 +3696,10 @@ local function finderSave()
  if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
  local header="SPARKLING CEXP FINDER v1 // READ ONLY\nplace="..game.PlaceId.." universe="..game.GameId
   .."\nIN = server->you remote event. OUT/RETURN = your game's own request and the server's reply (shared hook). TEXT = new or changed text with a number.\n"
- return type(writefile)=="function" and pcall(writefile,"AnomalyHub/universal/sparkling_cexp_capture_latest.txt",header..table.concat(finder.Lines,"\n"))
+ local body=header..table.concat(finder.Lines,"\n")
+ local ok=type(writefile)=="function" and pcall(writefile,"AnomalyHub/universal/sparkling_cexp_capture_latest.txt",body)
+ if controller.UploadLog then controller.UploadLog("AnomalyHub/universal/sparkling_cexp_capture_latest.txt",body,{Force=not finder.Active,Kind="latest",Throttle=60}) end
+ return ok
 end
 local function interesting(text)
  text=tostring(text or "")
@@ -3776,8 +3779,140 @@ local function startFinder()
   end
  end)
 end
-finder.Button=ui.Button(finderCard,"Start CEXP Finder",14,72,180,startFinder,colors.AccentSoft)
-finder.Button.Size=UDim2.new(1,-28,0,34)
+-- CEXP Source Probe (SP-128): read-only check of Requests.TitleData (Titles track 100k/500k Combat EXP!),
+-- FetchData keys, and relevant client UI/Title scripts (read-only decompile when available). Spends 0 Zeni.
+local probingCexp=false
+local function probeCexpSources()
+ if probingCexp then return end
+ probingCexp=true
+ finderStatus.Text="Probing TitleData, FetchData, and Title/UI scripts (0 Zeni)..."
+ task.spawn(function()
+  local lines={
+   "SPARKLING CEXP SOURCE PROBE v1 // READ ONLY (0 Zeni)",
+   "place="..game.PlaceId.." universe="..game.GameId.." unix="..os.time(),
+  }
+  local function dumpDeep(val,depth,budget)
+   budget.n-=1;if budget.n<=0 then return "<budget>" end
+   local k=typeof(val)
+   if k=="string" then return string.format("%q",val:sub(1,300)) end
+   if k=="Instance" then return val.ClassName..":"..val:GetFullName():sub(1,160) end
+   if k~="table" then return tostring(val) end
+   if depth>=5 then return "{...}" end
+   local parts,cnt={},0
+   for key,item in pairs(val) do
+    cnt+=1;if cnt>120 then table.insert(parts,"<+more>");break end
+    table.insert(parts,tostring(key):sub(1,60).."="..dumpDeep(item,depth+1,budget))
+   end
+   table.sort(parts)
+   return "{"..table.concat(parts,", ").."}"
+  end
+  local req=rs:FindFirstChild("Requests")
+  local foundHighlight=nil
+
+  -- 1) Probe Requests.TitleData:InvokeServer()
+  local titleRf=req and req:FindFirstChild("TitleData")
+  if titleRf and titleRf:IsA("RemoteFunction") then
+   local okT,resT=pcall(function() return titleRf:InvokeServer() end)
+   table.insert(lines,"TITLEDATA_NOARGS ok="..tostring(okT).." type="..typeof(resT))
+   if okT and resT~=nil then
+    local dumped=dumpDeep(resT,0,{n=1500})
+    table.insert(lines,"TITLEDATA_BODY "..dumped)
+    local lower=dumped:lower()
+    if lower:find("combat",1,true) or lower:find("cexp",1,true) or lower:find("prodigy",1,true) or lower:find("hardened",1,true) then
+     foundHighlight="TitleData returned Combat/Title data! Check synced log."
+    end
+   elseif not okT then
+    table.insert(lines,"TITLEDATA_ERR "..tostring(resT))
+   end
+  else
+   table.insert(lines,"TITLEDATA missing_or_not_rf")
+  end
+
+  -- 2) Check FetchData keys for any new CEXP/EXP/Combat fields
+  local fetchRf=req and req:FindFirstChild("FetchData")
+  if fetchRf and fetchRf:IsA("RemoteFunction") then
+   local okF,prof=pcall(function() return fetchRf:InvokeServer() end)
+   if okF and type(prof)=="table" then
+    local keys={}
+    for k,v in pairs(prof) do
+     table.insert(keys,tostring(k).."("..typeof(v)..")")
+     local kl=tostring(k):lower()
+     if kl:find("exp",1,true) or kl:find("cexp",1,true) or kl:find("title",1,true) or kl:find("combat",1,true) then
+      table.insert(lines,"FETCHDATA_HIT "..tostring(k).."="..dumpDeep(v,0,{n=80}))
+     end
+    end
+    table.sort(keys)
+    table.insert(lines,"FETCHDATA_KEYS count="..#keys.." ["..table.concat(keys,", ").."]")
+   else
+    table.insert(lines,"FETCHDATA err="..tostring(prof))
+   end
+  end
+
+  -- 3) Inspect client Title/Stats/Talent scripts (read-only decompile if executor provides it)
+  local dec=env.decompile or decompile
+  if type(dec)=="function" then
+   local pg=localPlayer:FindFirstChildOfClass("PlayerGui")
+   local ps=localPlayer:FindFirstChildOfClass("PlayerScripts")
+   local function findPath(root,parts)
+    local cur=root
+    for _,p in ipairs(parts) do cur=cur and cur:FindFirstChild(p) end
+    return cur
+   end
+   local scriptTargets={
+    {"PlayerGui.Inventory.TitleMenu", pg and findPath(pg,{"Inventory","TitleMenu"})},
+    {"PlayerGui.Inventory.CharacterInfo", pg and findPath(pg,{"Inventory","PlayerStat","CharacterInfoHolder","CharacterInfo","LocalScript"})},
+    {"PlayerGui.Inventory.Stats", pg and findPath(pg,{"Inventory","PlayerStat","Stats","LocalScript"})},
+    {"PlayerScripts.NewTalents", ps and findPath(ps,{"NewTalents"})},
+    {"RS.NEWUI.KiMenu.Code.TalentCards", findPath(rs,{"NEWUI","KiMenu","Code","TalentCards"})},
+    {"RS.NEWUI.KiMenu.Code.Check", findPath(rs,{"NEWUI","KiMenu","Code","Check"})},
+    {"RS.NEWUI.KiMenu.Code.Inventory", findPath(rs,{"NEWUI","KiMenu","Code","Inventory"})},
+    {"RS.NEWUI.HudData", findPath(rs,{"NEWUI","HudData"})},
+    {"RS.NEWUI.HudCore", findPath(rs,{"NEWUI","HudCore"})},
+   }
+   local kws={"titledata","titlemenu","combatexp","cexp","prodigy","hardened","varrik","invokeserver","fireserver","talentdraw","fetchdata","progress"}
+   for _,item in ipairs(scriptTargets) do
+    local label,inst=item[1],item[2]
+    if inst then
+     local okD,src=pcall(dec,inst)
+     if okD and type(src)=="string" and #src>0 then
+      table.insert(lines,"SCRIPT "..label.." bytes="..#src)
+      local ln,matched=0,0
+      for line in src:gmatch("[^\r\n]+") do
+       ln+=1
+       local low=line:lower()
+       local hit=false
+       for _,w in ipairs(kws) do if low:find(w,1,true) then hit=true;break end end
+       if hit or label=="PlayerGui.Inventory.TitleMenu" then
+        matched+=1
+        if matched<=90 then table.insert(lines,string.format("  L%d: %s",ln,line:sub(1,220))) end
+       end
+      end
+     else
+      table.insert(lines,"SCRIPT "..label.." decompile_err="..tostring(src):sub(1,100))
+     end
+    else
+     table.insert(lines,"SCRIPT "..label.." missing")
+    end
+   end
+  else
+   table.insert(lines,"DECOMPILE unavailable")
+  end
+
+  local report=table.concat(lines,"\n").."\n"
+  local probePath="AnomalyHub/universal/sparkling_cexp_probe_latest.txt"
+  local saved=false
+  if type(writefile)=="function" then
+   if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal") end
+   saved=pcall(writefile,probePath,report)
+  end
+  if controller.UploadLog then controller.UploadLog(probePath,report,{Force=true,Manual=true,Kind="latest"}) end
+  finderStatus.Text=(foundHighlight or (saved and "CEXP probe saved & uploaded ("..#lines.." lines)." or "CEXP probe finished (save failed).")).." Output: sparkling_cexp_probe_latest.txt"
+  probingCexp=false
+ end)
+end
+
+finder.Button=ui.FitColumn(ui.Button(finderCard,"Start CEXP Finder",0,0,180,startFinder,colors.AccentSoft),0,72)
+ui.FitColumn(ui.Button(finderCard,"Probe CEXP (TitleData)",0,0,180,probeCexpSources,colors.Surface),1,72)
 controller.RegisterCleanup(function()stopFinder("Unloaded.")end)
 
 -- Forms Scan (SP-105): which forms you own and where False Super Saiyan's mastery lives aren't in any capture. The profile has

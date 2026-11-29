@@ -3327,3 +3327,22 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_013716`, SHA-256 verified).
 
 **Next step:** run a live PvE/PvP fight on **Auto Parry v19.1** and inspect the synced v8.1 log in `Xostrath/anomalys-hub-logs`.
+
+## SP-128 — Read-only CEXP Source Probe (`Requests.TitleData` + Title/UI scripts) added to CEXP Finder (2026-11-29)
+
+**User:** "i still need to find a way to see cexp without talking to varrik".
+
+**Lead identified (source & fingerprint inspection):**
+- `CombatEXP` lives in `ServerStorage.DataFolder[player.Name].CombatEXP` (SP-077) and is omitted from `FetchData:InvokeServer()`'s 60-key profile (SP-074/106).
+- **Untested lead:** `ReplicatedStorage.Requests.TitleData` (`RemoteFunction`) and `PlayerGui.Inventory.TitleMenu` have never been inspected. `GameGuide` lists two Combat EXP milestone titles (**Combat Prodigy** = 100k Combat EXP, **Battle Hardened** = 500k Combat EXP); if `TitleData:InvokeServer()` returns title progress values, it could expose live CEXP without talking to Varrik or spending 5,000 Zeni.
+
+**Implemented / compile-only — Recorders → SPARKLING CEXP FINDER → `Probe CEXP (TitleData)`:**
+- Read-only probe (0 Zeni spent, zero gameplay mutation):
+  1. Invokes `Requests.TitleData:InvokeServer()` and dumps the returned table (`TITLEDATA_BODY`).
+  2. Checks `Requests.FetchData:InvokeServer()` keys for any newly added CEXP/EXP/Combat/Title field.
+  3. Decompiles (read-only, when executor supports `decompile`) `TitleMenu`, `CharacterInfo.LocalScript`, `Stats.LocalScript`, `NewTalents`, `NEWUI.KiMenu.Code.TalentCards/Check/Inventory`, and `NEWUI.HudData/HudCore` for lines referencing `TitleData`/`CombatEXP`/`CEXP`/`Varrik`/`InvokeServer`.
+  4. Writes `AnomalyHub/universal/sparkling_cexp_probe_latest.txt` and auto-uploads via Private GitHub Log Sync (also hooked CEXP Finder's regular capture save into `controller.UploadLog`).
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_014110`, SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader, click **Recorders → SPARKLING CEXP FINDER → Probe CEXP (TitleData)**, and inspect `sparkling_cexp_probe_latest.txt` in `Xostrath/anomalys-hub-logs`. If `TitleData` exposes Combat EXP progress, wire it straight into Visuals and Dashboard SESSION STATS.

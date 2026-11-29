@@ -3403,3 +3403,23 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader, open Visuals, and verify Form Mastery + Skill Mastery display cleanly without `table: 0x...` or truncation.
+
+## SP-132 — Fight Profile tab v1: permanent PvP fight record, W/L stats, H2H opponents & grip tracking (2026-11-29)
+
+**User:** "add a fight profile tab to the GUI, it should have a permanent record of your fights, who you fought, if you won it who gripped if applicable, your w/l record, their names, and ingame names as well".
+
+**Implemented / compile-only — Sparkling Fight Profile v1 (`FightProfile` tab):**
+- **New `Fight Profile` sidebar tab** between `Combat` and `Visuals` (Sparkling profile).
+- **Permanent local JSON storage** per Roblox account (`AnomalyHub/universal/sparkling_fight_profile_<UserId>.json`, up to 500 fights, saved immediately on every fight/grip update/edit/delete and on teleport/cleanup), plus **`Export TXT`** (writes `sparkling_fight_profile_<UserId>_export.txt` and uploads to Private GitHub Log Sync if configured).
+- **Automatic read-only PvP tracker** (real players only — ignores NPCs, Shadows, and bosses):
+  - Tracks live engagements via verified Sparkling attributes (`LastAttacker`, `Lasthit`, `SparPartner`, `TaggedBy<User>Cooldown`) across both your character and other players' characters.
+  - Resolves and caches every fighter's **Roblox Display Name**, **`@Username`**, and **In-Game Character Name** (`Character@CharacterName`, `Player@CharacterName`, or overhead `[Rank]\n<Name>` child), plus your own character name (`myChar`), race, and battle power snapshot.
+  - Detects **Wins** and **Losses** on `Knocked` child addition, `Humanoid.Died` / `Health <= 0`, and low-HP / knocked `PlayerRemoving` (**Combat Log**), distinguishing **Real** fights from **Spars** (`@SparPartner`).
+  - **Grip attribution:** watches the verified `Gripping` child (`SpeedCheck` L21) on nearby players (within 22 studs) while a fighter is `Knocked`; when they die, upgrades the fight to `Gripped` with exact attribution (`Gripped by You`, `Gripped by Opponent`, or `Gripped by <ThirdParty>`). If `Knocked` ends while alive, closes as `Knocked · No grip`.
+- **UI:**
+  - **Fight Record summary tiles:** `W / L RECORD`, `WIN RATE`, `STREAK`, `GRIPS LANDED`, `TIMES GRIPPED`, `SPARS`, plus live combat status bar.
+  - **Fight History section:** switch between **Fight Log**, **Opponents (H2H)** (grouped W-L and grip totals per opponent with one-click filter), and **`+ Log Fight`** manual entry drawer (with quick server player autofill); filter pills (`All`, `Wins`, `Losses`, `Gripped`, `Spars`), live search by `@username`, display name, or in-game name, two-click delete & clear confirmations.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader, open **Fight Profile**, and verify automatic recording on a spar or PvP fight (and grip attribution if gripped).

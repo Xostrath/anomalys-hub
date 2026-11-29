@@ -344,6 +344,7 @@ local pageMeta = {
 	Auto = {"AUTO", "Automatic activities and setup controls"},
 	Recorders = {"RECORDERS", "Capture manual play to prepare or improve game features"},
 	Combat = {"COMBAT", "Combat recording and defense tools"},
+	FightProfile = {"FIGHT PROFILE", "Permanent PvP fight history, W/L record, opponents and grips"},
 	Visuals = {"VISUALS", "Profile details for you or another player"},
 	Servers = {"SERVER NAVIGATION", "Rejoin or move to another public server"},
 	Chat = {"CHAT LOGS", "Live in-server chat history. The newest 100 messages are kept."},
@@ -369,8 +370,8 @@ for _, name in ipairs({"Home", "General", "ESP", "Servers", "Chat", "Settings"})
 if env.__AnomalyDetectedProfile == "BeyondNen" then makePage("Auto") end
 if env.__AnomalyDetectedProfile == "HunterXEnter" or env.__AnomalyDetectedProfile == "Sparkling" then makePage("Auto") end
 
--- Sparkling: Auto holds training (Auto Meditation); Auto Parry lives on Combat.
-if env.__AnomalyDetectedProfile == "Sparkling" then makePage("Combat"); makePage("Visuals") end
+-- Sparkling: Auto holds training (Auto Meditation); Auto Parry lives on Combat; FightProfile tracks permanent PvP history.
+if env.__AnomalyDetectedProfile == "Sparkling" then makePage("Combat"); makePage("FightProfile"); makePage("Visuals") end
 if env.__AnomalyDetectedProfile == "HunterXEnter" or env.__AnomalyDetectedProfile == "Sparkling" then makePage("Recorders") end
 
 local function selectTab(name)
@@ -395,6 +396,7 @@ end
 local tabNames = {{"Home", "Dashboard","MAIN","◈"}, {"General", "General",nil,"◉"}}
 if pages.Auto then table.insert(tabNames,{"Auto","Auto",nil,"↻"})end
 if pages.Combat then table.insert(tabNames,{"Combat","Combat",nil,"◇"})end
+if pages.FightProfile then table.insert(tabNames,{"FightProfile","Fight Profile",nil,"⚔"})end
 if pages.Visuals then table.insert(tabNames,{"Visuals","Visuals",nil,"◐"})end
 table.insert(tabNames,{"ESP","Player & NPC ESP","VISION","◎"})
 table.insert(tabNames,{"Servers","Servers","UTILITIES","≡"})
@@ -9486,6 +9488,989 @@ controller.RegisterCleanup(function()
  if healthConnection then healthConnection:Disconnect() end
 end)
 
+end)()
+
+;(function()
+-- Sparkling Fight Profile v1 (SP-132): permanent PvP fight log, W/L record, H2H opponents, grip attribution, Roblox & in-game names. Read-only; sends no game requests.
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" or controller.Profile~="Sparkling" then return end
+local ui=controller.UI
+local page=ui and ui.Pages and ui.Pages.FightProfile
+if not page then return end
+local colors=ui.Colors
+local players=game:GetService("Players")
+local http=game:GetService("HttpService")
+local run=game:GetService("RunService")
+local localPlayer=players.LocalPlayer
+
+local SAVE_PATH="AnomalyHub/universal/sparkling_fight_profile_"..tostring(localPlayer.UserId)..".json"
+local EXPORT_PATH="AnomalyHub/universal/sparkling_fight_profile_"..tostring(localPlayer.UserId).."_export.txt"
+local MAX_FIGHTS=500
+local ENGAGE_WINDOW=40
+local GRIP_WATCH_WINDOW=35
+local GRIP_RANGE=22
+
+local COL_WIN=Color3.fromRGB(72,199,142)
+local COL_LOSS=Color3.fromRGB(235,87,87)
+local COL_SPAR=Color3.fromRGB(115,175,255)
+local COL_GRIP=Color3.fromRGB(245,180,82)
+
+local store={version=1,nextId=1,fights={}}
+local identityCache={}
+local engagements={}
+local pendingGrips={}
+local grippingNow={}
+local lastLoggedAt={}
+local charConns={}
+local playerConns={}
+local uiState={view="log",filter="all",search="",limit=50,manualOpen=false,manualResult="Win",manualKind="Real",manualGrip="None",manualPickIdx=0,clearConfirmAt=0,dirty=true}
+
+local function trim(s)return (tostring(s or ""):gsub("^%s*(.-)%s*$","%1"))end
+local function lower(s)return tostring(s or ""):lower()end
+
+local function loadStore()
+ if type(readfile)~="function" then return end
+ local ok,raw=pcall(readfile,SAVE_PATH)
+ if not ok or type(raw)~="string" or raw=="" then return end
+ local dok,decoded=pcall(function()return http:JSONDecode(raw)end)
+ if not dok or type(decoded)~="table" then return end
+ if type(decoded.fights)=="table" then store.fights=decoded.fights end
+ store.nextId=tonumber(decoded.nextId) or (#store.fights+1)
+end
+local function saveStore()
+ if type(writefile)~="function" then return false end
+ if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+ local ok,encoded=pcall(function()return http:JSONEncode(store)end)
+ if not ok then return false end
+ return pcall(writefile,SAVE_PATH,encoded)
+end
+loadStore()
+
+local function readOverheadName(character)
+ if not character then return nil end
+ for _,child in ipairs(character:GetChildren())do
+  local n=child.Name:match("^%[.-%]\n(.+)$")
+  if n and n~="" then return trim(n) end
+ end
+ return nil
+end
+
+local function readCharacterName(player,character)
+ local c=character or (player and player.Character)
+ local a=c and c:GetAttribute("CharacterName")
+ if type(a)=="string" and a~="" then return trim(a) end
+ local b=player and player:GetAttribute("CharacterName")
+ if type(b)=="string" and b~="" then return trim(b) end
+ return readOverheadName(c)
+end
+
+local function myCharacterName()
+ if type(controller.SparklingProfile)=="function" then
+  local prof=controller.SparklingProfile()
+  if type(prof)=="table" and type(prof.CharacterName)=="string" and prof.CharacterName~="" then return trim(prof.CharacterName) end
+ end
+ return readCharacterName(localPlayer,localPlayer.Character) or localPlayer.DisplayName
+end
+
+local function currentArea()
+ local c=localPlayer.Character
+ local obj=c and c:FindFirstChild("CurrentArea")
+ return (obj and obj:IsA("ValueBase") and type(obj.Value)=="string" and obj.Value~="") and obj.Value or nil
+end
+
+local function updateIdentity(player)
+ if not player or not player:IsA("Player") then return nil end
+ local key=lower(player.Name)
+ local info=identityCache[key] or {}
+ local char=player.Character
+ info.user=player.Name
+ info.display=player.DisplayName
+ info.userId=player.UserId
+ local ig=readCharacterName(player,char)
+ if ig and ig~="" then info.char=ig end
+ local race=char and char:GetAttribute("Race")
+ if type(race)=="string" and race~="" then info.race=race end
+ local plObj=char and char:FindFirstChild("PowerLevel")
+ if plObj and plObj:IsA("ValueBase") and type(plObj.Value)=="number" then info.pl=math.floor(plObj.Value+0.5) end
+ info.seenAt=os.time()
+ identityCache[key]=info
+ return info
+end
+
+local function resolvePlayer(nameOrPlayer)
+ if typeof(nameOrPlayer)=="Instance" then
+  if nameOrPlayer:IsA("Player") then return nameOrPlayer,updateIdentity(nameOrPlayer) end
+  local p=players:GetPlayerFromCharacter(nameOrPlayer)
+  if p then return p,updateIdentity(p) end
+  return nil,nil
+ end
+ local s=trim(nameOrPlayer)
+ if s=="" then return nil,nil end
+ local p=players:FindFirstChild(s)
+ if not p then
+  local ls=lower(s)
+  for _,cand in ipairs(players:GetPlayers())do
+   if lower(cand.Name)==ls then p=cand;break end
+  end
+ end
+ if p then return p,updateIdentity(p) end
+ local cached=identityCache[lower(s)]
+ if cached then return nil,cached end
+ return nil,nil
+end
+
+local function formatIdentity(user,display,charName)
+ local u=trim(user)
+ local d=trim(display)
+ local c=trim(charName)
+ local rbx=""
+ if d~="" and u~="" and lower(d)~=lower(u) then rbx=d.." (@"..u..")"
+ elseif u~="" then rbx="@"..u
+ elseif d~="" then rbx=d end
+ if c~="" then
+  return rbx~="" and (c.." · "..rbx) or c
+ end
+ return rbx~="" and rbx or "Unknown"
+end
+
+local function formatTime(ts)
+ local t=tonumber(ts)
+ if not t then return "" end
+ local ok,str=pcall(os.date,"%b %d %H:%M",t)
+ return ok and str or tostring(t)
+end
+
+local function formatShortDate(ts)
+ local t=tonumber(ts)
+ if not t then return "" end
+ local ok,str=pcall(os.date,"%b %d",t)
+ return ok and str or tostring(t)
+end
+
+local function rootPos(character)
+ local r=character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart)
+ return r and r:IsA("BasePart") and r.Position or nil
+end
+
+local function touchEngagement(oppUser,direction,isSpar)
+ if not oppUser or oppUser=="" or lower(oppUser)==lower(localPlayer.Name) then return nil end
+ local p,info=resolvePlayer(oppUser)
+ if not info then return nil end
+ local key=lower(info.user)
+ local now=os.clock()
+ local e=engagements[key]
+ if not e or now-(e.lastAt or 0)>ENGAGE_WINDOW then
+  e={key=key,user=info.user,startedAt=now,lastAt=now,isSpar=false}
+  engagements[key]=e
+ end
+ e.lastAt=now
+ e.info=info
+ if direction=="out" then e.youHitAt=now elseif direction=="in" then e.theyHitAt=now end
+ if isSpar then e.isSpar=true end
+ return e
+end
+
+local function bestActiveOpponent(preferredName,excludeKey)
+ local now=os.clock()
+ if preferredName and preferredName~="" and lower(preferredName)~=lower(localPlayer.Name) then
+  local _,info=resolvePlayer(preferredName)
+  if info and lower(info.user)~=excludeKey then
+   local e=engagements[lower(info.user)]
+   return info,e
+  end
+ end
+ local bestE
+ for key,e in pairs(engagements)do
+  if key~=excludeKey and now-(e.lastAt or 0)<=ENGAGE_WINDOW then
+   if not bestE or e.lastAt>bestE.lastAt then bestE=e end
+  end
+ end
+ if bestE then
+  local _,fresh=resolvePlayer(bestE.user)
+  return fresh or bestE.info,bestE
+ end
+ return nil,nil
+end
+
+local function findNearestGripper(victimChar,victimUserLower)
+ local vPos=rootPos(victimChar)
+ local now=os.clock()
+ local best,bestDist
+ for gKey,g in pairs(grippingNow)do
+  if gKey~=victimUserLower and now-(g.ts or 0)<=8 then
+   local gPlayer=players:FindFirstChild(g.user)
+   local gChar=gPlayer and gPlayer.Character
+   local gPos=rootPos(gChar) or g.pos
+   local dist=(vPos and gPos) and (vPos-gPos).Magnitude or 999
+   if dist<=GRIP_RANGE and (not bestDist or dist<bestDist) then
+    best,bestDist=g,dist
+   end
+  end
+ end
+ if best then return best end
+ -- Also check live Gripping children directly in case ChildAdded was missed.
+ if vPos then
+  for _,p in ipairs(players:GetPlayers())do
+   if lower(p.Name)~=victimUserLower and p.Character and p.Character:FindFirstChild("Gripping") then
+    local pPos=rootPos(p.Character)
+    local dist=pPos and (vPos-pPos).Magnitude or 999
+    if dist<=GRIP_RANGE and (not bestDist or dist<bestDist) then
+     local info=updateIdentity(p)
+     best,bestDist={user=info.user,display=info.display,char=info.char,ts=now,pos=pPos},dist
+    end
+   end
+  end
+ end
+ return best
+end
+
+local function makeGripRecord(gripperInfo,oppUserLower)
+ if not gripperInfo or not gripperInfo.user then return nil end
+ local gLower=lower(gripperInfo.user)
+ local role="ThirdParty"
+ if gLower==lower(localPlayer.Name) then role="You"
+ elseif gLower==oppUserLower then role="Opponent" end
+ return {
+  role=role,
+  user=gripperInfo.user,
+  display=gripperInfo.display or gripperInfo.user,
+  char=gripperInfo.char or "",
+ }
+end
+
+local function recordFight(result,oppInfo,kind,method,grippedBy,duration)
+ if not oppInfo or not oppInfo.user then return nil end
+ local key=lower(oppInfo.user)
+ local now=os.clock()
+ local existingPending=pendingGrips[key]
+ if existingPending and now-existingPending.openedAt<=12 and existingPending.fight.result==result then
+  if grippedBy then
+   existingPending.fight.method="Gripped"
+   existingPending.fight.grippedBy=grippedBy
+   saveStore();uiState.dirty=true
+  end
+  return existingPending.fight
+ end
+ if lastLoggedAt[key] and now-lastLoggedAt[key]<10 then return nil end
+ lastLoggedAt[key]=now
+ local entry={
+  id=store.nextId,
+  ts=os.time(),
+  placeId=game.PlaceId,
+  area=currentArea() or "",
+  myChar=myCharacterName(),
+  oppUser=oppInfo.user,
+  oppDisplay=oppInfo.display or oppInfo.user,
+  oppChar=oppInfo.char or "",
+  oppUserId=oppInfo.userId,
+  oppRace=oppInfo.race or "",
+  oppPL=oppInfo.pl,
+  result=result,
+  kind=kind or "Real",
+  method=method or "Knocked",
+  grippedBy=grippedBy,
+  duration=duration and math.max(1,math.floor(duration+0.5)) or nil,
+ }
+ store.nextId+=1
+ table.insert(store.fights,1,entry)
+ while #store.fights>MAX_FIGHTS do table.remove(store.fights) end
+ saveStore()
+ uiState.dirty=true
+ return entry
+end
+
+local function confirmPendingGrip(victimKey,victimChar)
+ local pg=pendingGrips[victimKey]
+ if not pg then return end
+ local gripper=pg.candidate or findNearestGripper(victimChar,victimKey)
+ if gripper then
+  pg.fight.method="Gripped"
+  pg.fight.grippedBy=makeGripRecord(gripper,lower(pg.fight.oppUser))
+  saveStore()
+  uiState.dirty=true
+ end
+ pendingGrips[victimKey]=nil
+end
+
+local function noteGripper(player)
+ local info=updateIdentity(player)
+ if not info then return end
+ local gKey=lower(info.user)
+ local gPos=rootPos(player.Character)
+ local gRec={user=info.user,display=info.display,char=info.char or "",ts=os.clock(),pos=gPos}
+ grippingNow[gKey]=gRec
+ -- Attach to any open pending grip target within range.
+ for vKey,pg in pairs(pendingGrips)do
+  if vKey~=gKey then
+   local vPos=rootPos(pg.victimChar) or pg.lastPos
+   if not vPos or not gPos or (vPos-gPos).Magnitude<=GRIP_RANGE then
+    pg.candidate=gRec
+   end
+  end
+ end
+end
+
+local function watchCharacter(player,character)
+ if not player or not character then return end
+ local pKey=lower(player.Name)
+ if charConns[pKey] then
+  for _,c in ipairs(charConns[pKey])do pcall(function()c:Disconnect()end) end
+ end
+ local list={}
+ charConns[pKey]=list
+ local function bind(sig,fn)
+  local c=controller.Connect(sig,fn)
+  if c then table.insert(list,c) end
+ end
+ updateIdentity(player)
+ local isSelf=(player==localPlayer)
+
+ local function scanCombatAttrs()
+  updateIdentity(player)
+  local lastAtk=character:GetAttribute("LastAttacker")
+  local lastHit=character:GetAttribute("Lasthit")
+  local spar=character:GetAttribute("SparPartner")
+  if isSelf then
+   if type(spar)=="string" and spar~="" then touchEngagement(spar,"in",true) end
+   if type(lastAtk)=="string" and lastAtk~="" then touchEngagement(lastAtk,"in",type(spar)=="string" and lower(spar)==lower(lastAtk)) end
+   if type(lastHit)=="string" and lastHit~="" then touchEngagement(lastHit,"in",type(spar)=="string" and lower(spar)==lower(lastHit)) end
+   for attrName in pairs(character:GetAttributes())do
+    local tagger=attrName:match("^TaggedBy(.+)Cooldown$")
+    if tagger and tagger~="" and lower(tagger)~=lower(localPlayer.Name) then
+     touchEngagement(tagger,"in",type(spar)=="string" and lower(spar)==lower(tagger))
+    end
+   end
+  else
+   local meLower=lower(localPlayer.Name)
+   local isSpar=(type(spar)=="string" and lower(spar)==meLower)
+   if isSpar then touchEngagement(player.Name,"out",true) end
+   if type(lastAtk)=="string" and lower(lastAtk)==meLower then touchEngagement(player.Name,"out",isSpar) end
+   if type(lastHit)=="string" and lower(lastHit)==meLower then touchEngagement(player.Name,"out",isSpar) end
+   if character:GetAttribute("TaggedBy"..localPlayer.Name.."Cooldown")~=nil then
+    touchEngagement(player.Name,"out",isSpar)
+   end
+  end
+ end
+
+ bind(character.AttributeChanged,function(attrName)
+  if attrName=="CharacterName" or attrName=="Race" then updateIdentity(player);return end
+  if attrName=="LastAttacker" or attrName=="Lasthit" or attrName=="SparPartner" or attrName:match("^TaggedBy.+Cooldown$") then
+   scanCombatAttrs()
+  end
+ end)
+
+ local function handleKnocked()
+  scanCombatAttrs()
+  local spar=character:GetAttribute("SparPartner")
+  local lastAtk=character:GetAttribute("LastAttacker")
+  local lastHit=character:GetAttribute("Lasthit")
+  if isSelf then
+   local preferred=(type(lastAtk)=="string" and lastAtk~="" and lastAtk) or (type(lastHit)=="string" and lastHit~="" and lastHit) or (type(spar)=="string" and spar~="" and spar)
+   local oppInfo,eng=bestActiveOpponent(preferred,lower(localPlayer.Name))
+   if not oppInfo then return end
+   local kind=((eng and eng.isSpar) or (type(spar)=="string" and lower(spar)==lower(oppInfo.user))) and "Spar" or "Real"
+   local dur=eng and (os.clock()-eng.startedAt) or nil
+   local fight=recordFight("Loss",oppInfo,kind,"Knocked",nil,dur)
+   if fight then
+    pendingGrips[lower(localPlayer.Name)]={fight=fight,victimChar=character,lastPos=rootPos(character),openedAt=os.clock(),candidate=nil}
+   end
+  else
+   local meLower=lower(localPlayer.Name)
+   local eng=engagements[pKey]
+   local active=eng and (os.clock()-(eng.lastAt or 0)<=ENGAGE_WINDOW)
+   local hitByMe=(type(lastAtk)=="string" and lower(lastAtk)==meLower) or (type(lastHit)=="string" and lower(lastHit)==meLower) or (type(spar)=="string" and lower(spar)==meLower)
+   if not active and not hitByMe then return end
+   local oppInfo=updateIdentity(player)
+   local kind=((eng and eng.isSpar) or (type(spar)=="string" and lower(spar)==meLower)) and "Spar" or "Real"
+   local dur=eng and (os.clock()-eng.startedAt) or nil
+   local fight=recordFight("Win",oppInfo,kind,"Knocked",nil,dur)
+   if fight then
+    pendingGrips[pKey]={fight=fight,victimChar=character,lastPos=rootPos(character),openedAt=os.clock(),candidate=nil}
+   end
+  end
+ end
+
+ local function handleDeath()
+  local victimKey=isSelf and lower(localPlayer.Name) or pKey
+  if pendingGrips[victimKey] then
+   confirmPendingGrip(victimKey,character)
+   return
+  end
+  scanCombatAttrs()
+  local spar=character:GetAttribute("SparPartner")
+  local lastAtk=character:GetAttribute("LastAttacker")
+  local lastHit=character:GetAttribute("Lasthit")
+  local gripper=findNearestGripper(character,victimKey)
+  if isSelf then
+   local preferred=(type(lastAtk)=="string" and lastAtk~="" and lastAtk) or (type(lastHit)=="string" and lastHit~="" and lastHit) or (type(spar)=="string" and spar~="" and spar)
+   local oppInfo,eng=bestActiveOpponent(preferred,victimKey)
+   if not oppInfo then return end
+   local kind=((eng and eng.isSpar) or (type(spar)=="string" and lower(spar)==lower(oppInfo.user))) and "Spar" or "Real"
+   local dur=eng and (os.clock()-eng.startedAt) or nil
+   local gripRec=gripper and makeGripRecord(gripper,lower(oppInfo.user)) or nil
+   recordFight("Loss",oppInfo,kind,gripRec and "Gripped" or "Died",gripRec,dur)
+  else
+   local meLower=lower(localPlayer.Name)
+   local eng=engagements[pKey]
+   local active=eng and (os.clock()-(eng.lastAt or 0)<=ENGAGE_WINDOW)
+   local hitByMe=(type(lastAtk)=="string" and lower(lastAtk)==meLower) or (type(lastHit)=="string" and lower(lastHit)==meLower)
+   if not active and not hitByMe then return end
+   local oppInfo=updateIdentity(player)
+   local kind=((eng and eng.isSpar) or (type(spar)=="string" and lower(spar)==meLower)) and "Spar" or "Real"
+   local dur=eng and (os.clock()-eng.startedAt) or nil
+   local gripRec=gripper and makeGripRecord(gripper,pKey) or nil
+   recordFight("Win",oppInfo,kind,gripRec and "Gripped" or "Died",gripRec,dur)
+  end
+ end
+
+ bind(character.ChildAdded,function(child)
+  if child.Name=="Gripping" then
+   noteGripper(player)
+  elseif child.Name=="Knocked" then
+   handleKnocked()
+  elseif child.Name:match("^%[.-%]\n") then
+   updateIdentity(player)
+  end
+ end)
+ bind(character.ChildRemoved,function(child)
+  if child.Name=="Gripping" then
+   if grippingNow[pKey] then grippingNow[pKey].ts=os.clock() end
+  elseif child.Name=="Knocked" then
+   local victimKey=isSelf and lower(localPlayer.Name) or pKey
+   local hum=character:FindFirstChildOfClass("Humanoid")
+   task.delay(0.35,function()
+    if pendingGrips[victimKey] and hum and hum.Health>1 and character.Parent then
+     pendingGrips[victimKey]=nil
+    end
+   end)
+  end
+ end)
+
+ local hum=character:FindFirstChildOfClass("Humanoid")
+ if hum then
+  bind(hum.Died,handleDeath)
+  bind(hum.HealthChanged,function(hp)
+   if hp<=0 then handleDeath() end
+  end)
+ end
+ bind(character.AncestryChanged,function(_,parent)
+  if not parent then
+   local victimKey=isSelf and lower(localPlayer.Name) or pKey
+   if pendingGrips[victimKey] then confirmPendingGrip(victimKey,character) end
+  end
+ end)
+end
+
+local function watchPlayer(player)
+ if not player then return end
+ local pKey=lower(player.Name)
+ updateIdentity(player)
+ local list={}
+ playerConns[pKey]=list
+ local function bind(sig,fn)
+  local c=controller.Connect(sig,fn)
+  if c then table.insert(list,c) end
+ end
+ bind(player.CharacterAdded,function(char)watchCharacter(player,char)end)
+ bind(player.AttributeChanged,function(attrName)if attrName=="CharacterName" then updateIdentity(player) end end)
+ if player.Character then watchCharacter(player,player.Character) end
+end
+
+for _,p in ipairs(players:GetPlayers())do watchPlayer(p) end
+controller.Connect(players.PlayerAdded,watchPlayer)
+controller.Connect(players.PlayerRemoving,function(player)
+ local pKey=lower(player.Name)
+ local char=player.Character
+ if pendingGrips[pKey] then
+  confirmPendingGrip(pKey,char)
+ else
+  local eng=engagements[pKey]
+  if eng and os.clock()-(eng.lastAt or 0)<=18 then
+   local hum=char and char:FindFirstChildOfClass("Humanoid")
+   local lowHp=(hum and hum.MaxHealth>0 and (hum.Health/hum.MaxHealth)<=0.45) or (char and char:FindFirstChild("Knocked")~=nil)
+   if lowHp then
+    local oppInfo=identityCache[pKey] or {user=player.Name,display=player.DisplayName,char=""}
+    recordFight("Win",oppInfo,eng.isSpar and "Spar" or "Real","Combat Log",nil,os.clock()-eng.startedAt)
+   end
+  end
+ end
+ if charConns[pKey] then for _,c in ipairs(charConns[pKey])do pcall(function()c:Disconnect()end) end; charConns[pKey]=nil end
+ if playerConns[pKey] then for _,c in ipairs(playerConns[pKey])do pcall(function()c:Disconnect()end) end; playerConns[pKey]=nil end
+ engagements[pKey]=nil
+end)
+
+-- === UI: FIGHT RECORD SUMMARY ===
+local summarySec=ui.Section(page,"Fight Record",146,true)
+summarySec.Frame.LayoutOrder=1
+local tileValues={}
+local tileDefs={
+ {"W / L RECORD",colors.Text},
+ {"WIN RATE",COL_WIN},
+ {"STREAK",colors.Accent},
+ {"GRIPS LANDED",COL_GRIP},
+ {"TIMES GRIPPED",COL_LOSS},
+ {"SPARS",COL_SPAR},
+}
+for i,def in ipairs(tileDefs)do
+ local col=(i-1)%3
+ local row=math.floor((i-1)/3)
+ local tile=ui.Create("Frame",{
+  Position=UDim2.new(col/3,col==0 and 14 or 4,0,row*54),
+  Size=UDim2.new(1/3,col==0 and -18 or (col==2 and -18 or -8),0,48),
+  BackgroundColor3=colors.Surface,BorderSizePixel=0,
+ },summarySec.Body)
+ ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},tile)
+ ui.Create("UIStroke",{Color=colors.Stroke,Thickness=1,Transparency=0.55},tile)
+ ui.Create("TextLabel",{
+  Position=UDim2.fromOffset(8,5),Size=UDim2.new(1,-16,0,12),BackgroundTransparency=1,
+  Font=Enum.Font.GothamSemibold,Text=def[1],TextColor3=colors.Muted,TextSize=8,TextXAlignment=Enum.TextXAlignment.Left,
+ },tile)
+ tileValues[i]=ui.Create("TextLabel",{
+  Position=UDim2.fromOffset(8,19),Size=UDim2.new(1,-16,0,22),BackgroundTransparency=1,
+  Font=Enum.Font.GothamBold,Text="--",TextColor3=def[2],TextSize=14,TextXAlignment=Enum.TextXAlignment.Left,
+  TextTruncate=Enum.TextTruncate.AtEnd,
+ },tile)
+end
+local liveStatus=ui.Create("TextLabel",{
+ Position=UDim2.fromOffset(14,112),Size=UDim2.new(1,-28,0,28),BackgroundTransparency=1,
+ Font=Enum.Font.Gotham,TextSize=10,TextColor3=colors.Muted,TextWrapped=true,TextXAlignment=Enum.TextXAlignment.Left,
+ Text="Idle · Auto-tracking PvP fights, knocks & grips permanently.",
+},summarySec.Body)
+
+-- === UI: FIGHT HISTORY & OPPONENTS ===
+local histSec=ui.Section(page,"Fight History",260,true)
+histSec.Frame.LayoutOrder=2
+
+-- View buttons row (y = 0)
+local viewBtns={}
+local function setView(v)
+ uiState.view=v;uiState.limit=50;uiState.dirty=true
+end
+viewBtns.log=ui.Button(histSec.Body,"Fight Log",14,0,120,function()setView("log")end,colors.AccentSoft)
+viewBtns.log.Position=UDim2.new(0,14,0,0);viewBtns.log.Size=UDim2.new(1/3,-14,0,28)
+viewBtns.opps=ui.Button(histSec.Body,"Opponents (H2H)",14,0,120,function()setView("opps")end,colors.Surface)
+viewBtns.opps.Position=UDim2.new(1/3,4,0,0);viewBtns.opps.Size=UDim2.new(1/3,-8,0,28)
+viewBtns.manual=ui.Button(histSec.Body,"+ Log Fight",14,0,120,function()
+ uiState.manualOpen=not uiState.manualOpen;uiState.dirty=true
+end,colors.Surface)
+viewBtns.manual.Position=UDim2.new(2/3,4,0,0);viewBtns.manual.Size=UDim2.new(1/3,-18,0,28)
+
+-- Filter pills row (y = 34)
+local filterDefs={{"all","All"},{"wins","Wins"},{"losses","Losses"},{"gripped","Gripped"},{"spars","Spars"}}
+local filterBtns={}
+for i,fd in ipairs(filterDefs)do
+ local b=ui.Button(histSec.Body,fd[2],14,34,80,function()
+  uiState.filter=fd[1];uiState.limit=50;uiState.dirty=true
+ end,fd[1]=="all" and colors.AccentSoft or colors.Surface)
+ b.Position=UDim2.new((i-1)/5,i==1 and 14 or 3,0,34)
+ b.Size=UDim2.new(1/5,i==1 and -17 or (i==5 and -17 or -6),0,24)
+ b.TextSize=9
+ filterBtns[fd[1]]=b
+end
+
+-- Search box (y = 64)
+local searchBox=ui.Create("TextBox",{
+ Position=UDim2.fromOffset(14,64),Size=UDim2.new(1,-28,0,28),BackgroundColor3=colors.Surface,
+ BorderSizePixel=0,Font=Enum.Font.Gotham,Text="",PlaceholderText="Search by @username, display name, or in-game name...",
+ TextColor3=colors.Text,PlaceholderColor3=colors.Muted,TextSize=10,ClearTextOnFocus=false,
+ TextXAlignment=Enum.TextXAlignment.Left,
+},histSec.Body)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,3)},searchBox)
+ui.Create("UIStroke",{Color=colors.Stroke,Thickness=1,Transparency=0.45},searchBox)
+ui.Create("UIPadding",{PaddingLeft=UDim.new(0,8),PaddingRight=UDim.new(0,8)},searchBox)
+controller.Connect(searchBox:GetPropertyChangedSignal("Text"),function()
+ uiState.search=lower(trim(searchBox.Text));uiState.limit=50;uiState.dirty=true
+end)
+
+-- Manual Entry drawer (collapsible, y = 98, height = 128 when open)
+local manualBox=ui.Create("Frame",{
+ Position=UDim2.fromOffset(14,98),Size=UDim2.new(1,-28,0,128),BackgroundColor3=colors.Surface,
+ BorderSizePixel=0,Visible=false,
+},histSec.Body)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},manualBox)
+ui.Create("UIStroke",{Color=colors.Accent,Thickness=1,Transparency=0.55},manualBox)
+
+local mUserBox=ui.Create("TextBox",{
+ Position=UDim2.fromOffset(8,8),Size=UDim2.new(0.5,-12,0,26),BackgroundColor3=colors.Background,
+ BorderSizePixel=0,Font=Enum.Font.Gotham,Text="",PlaceholderText="Opponent @username",
+ TextColor3=colors.Text,PlaceholderColor3=colors.Muted,TextSize=10,ClearTextOnFocus=false,TextXAlignment=Enum.TextXAlignment.Left,
+},manualBox)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,3)},mUserBox)
+ui.Create("UIPadding",{PaddingLeft=UDim.new(0,6)},mUserBox)
+
+local mCharBox=ui.Create("TextBox",{
+ Position=UDim2.new(0.5,4,0,8),Size=UDim2.new(0.5,-12,0,26),BackgroundColor3=colors.Background,
+ BorderSizePixel=0,Font=Enum.Font.Gotham,Text="",PlaceholderText="In-game character name",
+ TextColor3=colors.Text,PlaceholderColor3=colors.Muted,TextSize=10,ClearTextOnFocus=false,TextXAlignment=Enum.TextXAlignment.Left,
+},manualBox)
+ui.Create("UICorner",{CornerRadius=UDim.new(0,3)},mCharBox)
+ui.Create("UIPadding",{PaddingLeft=UDim.new(0,6)},mCharBox)
+
+local mPickBtn=ui.Button(manualBox,"Fill from Server Player",8,40,180,function()
+ local others={}
+ for _,p in ipairs(players:GetPlayers())do if p~=localPlayer then table.insert(others,p) end end
+ if #others==0 then return end
+ uiState.manualPickIdx=(uiState.manualPickIdx%#others)+1
+ local chosen=others[uiState.manualPickIdx]
+ local info=updateIdentity(chosen)
+ mUserBox.Text=info.user or chosen.Name
+ mCharBox.Text=info.char or ""
+end,colors.Background)
+mPickBtn.Size=UDim2.new(1,-16,0,24);mPickBtn.TextSize=9
+
+local mResBtn=ui.Button(manualBox,"Result: Win",8,68,90,function(b)
+ uiState.manualResult=(uiState.manualResult=="Win") and "Loss" or "Win"
+ b.Text="Result: "..uiState.manualResult
+ b.BackgroundColor3=(uiState.manualResult=="Win") and colors.AccentSoft or colors.Background
+end,colors.AccentSoft)
+mResBtn.Position=UDim2.new(0,8,0,68);mResBtn.Size=UDim2.new(1/3,-8,0,24);mResBtn.TextSize=9
+
+local mKindBtn=ui.Button(manualBox,"Type: Real",8,68,90,function(b)
+ uiState.manualKind=(uiState.manualKind=="Real") and "Spar" or "Real"
+ b.Text="Type: "..uiState.manualKind
+end,colors.Background)
+mKindBtn.Position=UDim2.new(1/3,3,0,68);mKindBtn.Size=UDim2.new(1/3,-6,0,24);mKindBtn.TextSize=9
+
+local gripOrder={"None","You","Opponent"}
+local gripLabels={None="Grip: None",You="Grip: You",Opponent="Grip: Opponent"}
+local mGripBtn=ui.Button(manualBox,"Grip: None",8,68,90,function(b)
+ local idx=1
+ for i,v in ipairs(gripOrder)do if v==uiState.manualGrip then idx=i;break end end
+ uiState.manualGrip=gripOrder[(idx%#gripOrder)+1]
+ b.Text=gripLabels[uiState.manualGrip]
+end,colors.Background)
+mGripBtn.Position=UDim2.new(2/3,3,0,68);mGripBtn.Size=UDim2.new(1/3,-11,0,24);mGripBtn.TextSize=9
+
+local mSaveBtn=ui.Button(manualBox,"Save Fight to Record",8,96,180,function()
+ local u=trim(mUserBox.Text):gsub("^@","")
+ local c=trim(mCharBox.Text)
+ if u=="" and c=="" then return end
+ local _,known=resolvePlayer(u)
+ local info={
+  user=(known and known.user) or (u~="" and u or c),
+  display=(known and known.display) or (u~="" and u or c),
+  char=(c~="" and c) or (known and known.char) or "",
+  userId=known and known.userId or nil,
+  race=known and known.race or "",
+  pl=known and known.pl or nil,
+ }
+ local gRec=nil
+ if uiState.manualGrip=="You" then
+  gRec={role="You",user=localPlayer.Name,display=localPlayer.DisplayName,char=myCharacterName()}
+ elseif uiState.manualGrip=="Opponent" then
+  gRec={role="Opponent",user=info.user,display=info.display,char=info.char}
+ end
+ lastLoggedAt[lower(info.user)]=nil
+ recordFight(uiState.manualResult,info,uiState.manualKind,gRec and "Gripped" or "Knocked",gRec,nil)
+ mUserBox.Text="";mCharBox.Text=""
+ uiState.manualOpen=false;uiState.dirty=true
+end,colors.AccentSoft)
+mSaveBtn.Size=UDim2.new(1,-16,0,24);mSaveBtn.TextSize=10
+
+-- List container + footer
+local listContainer=ui.Create("Frame",{
+ Position=UDim2.fromOffset(14,98),Size=UDim2.new(1,-28,0,60),BackgroundTransparency=1,
+},histSec.Body)
+
+local footerBar=ui.Create("Frame",{
+ Position=UDim2.fromOffset(14,166),Size=UDim2.new(1,-28,0,28),BackgroundTransparency=1,
+},histSec.Body)
+local countLabel=ui.Create("TextLabel",{
+ Position=UDim2.fromOffset(0,0),Size=UDim2.new(0.45,0,1,0),BackgroundTransparency=1,
+ Font=Enum.Font.Gotham,TextSize=9,TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,Text="0 fights",
+},footerBar)
+
+local exportBtn=ui.Button(footerBar,"Export TXT",0,2,88,function(b)
+ local lines={"SPARKLING FIGHT PROFILE EXPORT // "..localPlayer.DisplayName.." (@"..localPlayer.Name..")","Total fights: "..#store.fights,""}
+ for _,f in ipairs(store.fights)do
+  local gTxt="No grip"
+  if type(f.grippedBy)=="table" then
+   if f.grippedBy.role=="You" then gTxt="Gripped by You"
+   elseif f.grippedBy.role=="Opponent" then gTxt="Gripped by Opponent"
+   else gTxt="Gripped by "..formatIdentity(f.grippedBy.user,f.grippedBy.display,f.grippedBy.char) end
+  end
+  table.insert(lines,string.format("[%s] %s (%s) vs %s | %s | %s | as %s",
+   formatTime(f.ts),tostring(f.result),tostring(f.kind or "Real"),
+   formatIdentity(f.oppUser,f.oppDisplay,f.oppChar),
+   tostring(f.method or "Knocked"),gTxt,tostring(f.myChar or "?")))
+ end
+ local payload=table.concat(lines,"\n")
+ if type(writefile)=="function" then
+  if type(makefolder)=="function" then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+  pcall(writefile,EXPORT_PATH,payload)
+ end
+ if type(controller.UploadLog)=="function" then pcall(controller.UploadLog,"fight_profile",payload) end
+ b.Text="Exported!"
+ task.delay(2,function()if b and b.Parent then b.Text="Export TXT" end end)
+end,colors.Surface)
+exportBtn.Position=UDim2.new(1,-174,0,2);exportBtn.Size=UDim2.fromOffset(82,24);exportBtn.TextSize=9
+
+local clearBtn=ui.Button(footerBar,"Clear All",0,2,84,function(b)
+ local now=os.clock()
+ if now-uiState.clearConfirmAt<=3.5 then
+  store.fights={};saveStore();uiState.clearConfirmAt=0;b.Text="Clear All";uiState.dirty=true
+ else
+  uiState.clearConfirmAt=now;b.Text="Confirm?"
+  task.delay(3.6,function()if b and b.Parent and os.clock()-uiState.clearConfirmAt>3.4 then b.Text="Clear All" end end)
+ end
+end,colors.Surface)
+clearBtn.Position=UDim2.new(1,-86,0,2);clearBtn.Size=UDim2.fromOffset(86,24);clearBtn.TextSize=9
+
+local function describeGrip(f)
+ local g=f.grippedBy
+ if type(g)=="table" then
+  if g.role=="You" then return "Gripped by You",COL_GRIP
+  elseif g.role=="Opponent" then return "Gripped by Opponent",COL_LOSS
+  else return "Gripped by "..formatIdentity(g.user,g.display,g.char),COL_GRIP end
+ end
+ if f.method=="Combat Log" then return "Combat Log",COL_WIN end
+ if f.method=="Died" then return "Died (no grip seen)",colors.Muted end
+ return "Knocked · No grip",colors.Muted
+end
+
+local function matchesFilter(f)
+ if uiState.filter=="wins" and f.result~="Win" then return false end
+ if uiState.filter=="losses" and f.result~="Loss" then return false end
+ if uiState.filter=="gripped" and type(f.grippedBy)~="table" then return false end
+ if uiState.filter=="spars" and f.kind~="Spar" then return false end
+ if uiState.search~="" then
+  local hay=lower(tostring(f.oppUser or "").." "..tostring(f.oppDisplay or "").." "..tostring(f.oppChar or "").." "..tostring(f.myChar or ""))
+  if type(f.grippedBy)=="table" then
+   hay=hay.." "..lower(tostring(f.grippedBy.user or "").." "..tostring(f.grippedBy.char or ""))
+  end
+  if not hay:find(uiState.search,1,true) then return false end
+ end
+ return true
+end
+
+local function computeStats()
+ local wins,losses,gripsYou,gripsThem,sparW,sparL=0,0,0,0,0,0
+ local streakType,streakCount=nil,0
+ for i,f in ipairs(store.fights)do
+  local isWin=(f.result=="Win")
+  if isWin then wins+=1 else losses+=1 end
+  if f.kind=="Spar" then if isWin then sparW+=1 else sparL+=1 end end
+  if type(f.grippedBy)=="table" then
+   if f.grippedBy.role=="You" then gripsYou+=1
+   elseif f.result=="Loss" then gripsThem+=1 end
+  end
+  if i==1 then streakType=isWin and "W" or "L";streakCount=1
+  elseif streakType and ((streakType=="W" and isWin) or (streakType=="L" and not isWin)) then
+   if streakCount==i-1 then streakCount+=1 end
+  end
+ end
+ return wins,losses,gripsYou,gripsThem,sparW,sparL,streakType,streakCount
+end
+
+local function rebuildUI()
+ uiState.dirty=false
+ local wins,losses,gripsYou,gripsThem,sparW,sparL,sType,sCount=computeStats()
+ local total=wins+losses
+ tileValues[1].Text=wins.."W - "..losses.."L"
+ tileValues[2].Text=total>0 and string.format("%.1f%%",(wins/total)*100) or "--"
+ tileValues[3].Text=sType and (sType..tostring(sCount)) or "--"
+ tileValues[3].TextColor3=(sType=="W") and COL_WIN or ((sType=="L") and COL_LOSS or colors.Muted)
+ tileValues[4].Text=tostring(gripsYou)
+ tileValues[5].Text=tostring(gripsThem)
+ tileValues[6].Text=(sparW+sparL)>0 and (tostring(sparW+sparL).." ("..sparW.."W-"..sparL.."L)") or "0"
+
+ viewBtns.log.BackgroundColor3=(uiState.view=="log") and colors.AccentSoft or colors.Surface
+ viewBtns.opps.BackgroundColor3=(uiState.view=="opps") and colors.AccentSoft or colors.Surface
+ viewBtns.manual.BackgroundColor3=uiState.manualOpen and colors.AccentSoft or colors.Surface
+ for key,b in pairs(filterBtns)do b.BackgroundColor3=(uiState.filter==key) and colors.AccentSoft or colors.Surface end
+
+ manualBox.Visible=uiState.manualOpen
+ local listTop=uiState.manualOpen and 234 or 98
+ listContainer.Position=UDim2.fromOffset(14,listTop)
+
+ for _,ch in ipairs(listContainer:GetChildren())do ch:Destroy() end
+ local rowY=0
+
+ if uiState.view=="log" then
+  local filtered={}
+  for _,f in ipairs(store.fights)do if matchesFilter(f) then table.insert(filtered,f) end end
+  local shown=math.min(#filtered,uiState.limit)
+  if shown==0 then
+   ui.Create("TextLabel",{
+    Position=UDim2.fromOffset(0,6),Size=UDim2.new(1,0,0,34),BackgroundTransparency=1,
+    Font=Enum.Font.Gotham,TextSize=10,TextColor3=colors.Muted,TextWrapped=true,
+    Text=#store.fights==0 and "No PvP fights recorded yet. Fight another player and knocks, deaths & grips log automatically." or "No fights match the current filter/search.",
+   },listContainer)
+   rowY=46
+  else
+   for idx=1,shown do
+    local f=filtered[idx]
+    local isWin=(f.result=="Win")
+    local rowH=50
+    local row=ui.Create("Frame",{
+     Position=UDim2.fromOffset(0,rowY),Size=UDim2.new(1,0,0,rowH),
+     BackgroundColor3=colors.Surface,BorderSizePixel=0,
+    },listContainer)
+    ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},row)
+    ui.Create("Frame",{Position=UDim2.fromOffset(0,0),Size=UDim2.new(0,3,1,0),BackgroundColor3=isWin and COL_WIN or COL_LOSS,BorderSizePixel=0},row)
+    local badgeText=(isWin and "WIN" or "LOSS")..(f.kind=="Spar" and " · SPAR" or "")
+    local head=badgeText.."  ·  "..formatIdentity(f.oppUser,f.oppDisplay,f.oppChar)
+    ui.Create("TextLabel",{
+     Position=UDim2.fromOffset(10,5),Size=UDim2.new(1,-118,0,18),BackgroundTransparency=1,
+     Font=Enum.Font.GothamSemibold,Text=head,TextColor3=colors.Text,TextSize=10,
+     TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+    },row)
+    ui.Create("TextLabel",{
+     Position=UDim2.new(1,-106,0,5),Size=UDim2.fromOffset(80,18),BackgroundTransparency=1,
+     Font=Enum.Font.Gotham,Text=formatTime(f.ts),TextColor3=colors.Muted,TextSize=9,
+     TextXAlignment=Enum.TextXAlignment.Right,
+    },row)
+    local gText,gCol=describeGrip(f)
+    local metaParts={gText}
+    if f.myChar and f.myChar~="" then table.insert(metaParts,"as "..f.myChar) end
+    if f.duration then table.insert(metaParts,tostring(f.duration).."s") end
+    if f.oppRace and f.oppRace~="" then table.insert(metaParts,f.oppRace) end
+    ui.Create("TextLabel",{
+     Position=UDim2.fromOffset(10,26),Size=UDim2.new(1,-42,0,18),BackgroundTransparency=1,
+     Font=Enum.Font.Gotham,Text=table.concat(metaParts," · "),TextColor3=gCol,TextSize=9,
+     TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+    },row)
+    local delAt=0
+    local delBtn=ui.Create("TextButton",{
+     Position=UDim2.new(1,-24,0,13),Size=UDim2.fromOffset(20,24),BackgroundTransparency=1,
+     Font=Enum.Font.GothamBold,Text="×",TextColor3=colors.Muted,TextSize=13,AutoButtonColor=false,
+    },row)
+    controller.Connect(delBtn.Activated,function()
+     local now=os.clock()
+     if now-delAt<=2.5 then
+      for fi,item in ipairs(store.fights)do if item.id==f.id then table.remove(store.fights,fi);break end end
+      saveStore();uiState.dirty=true
+     else
+      delAt=now;delBtn.Text="?";delBtn.TextColor3=COL_LOSS
+      task.delay(2.6,function()if delBtn and delBtn.Parent and os.clock()-delAt>2.4 then delBtn.Text="×";delBtn.TextColor3=colors.Muted end end)
+     end
+    end)
+    rowY+=rowH+5
+   end
+   if #filtered>shown then
+    local moreBtn=ui.Button(listContainer,"Show More ("..(#filtered-shown).." remaining)",0,rowY,180,function()
+     uiState.limit+=50;uiState.dirty=true
+    end,colors.Surface)
+    moreBtn.Size=UDim2.new(1,0,0,26);moreBtn.TextSize=9
+    rowY+=32
+   end
+  end
+  countLabel.Text="Showing "..shown.." of "..#filtered.." ("..#store.fights.." total)"
+ else
+  -- Opponents (H2H) view
+  local byOpp,oppList={},{}
+  for _,f in ipairs(store.fights)do
+   if matchesFilter(f) then
+    local k=lower(f.oppUser or f.oppChar or "unknown")
+    local rec=byOpp[k]
+    if not rec then
+     rec={key=k,user=f.oppUser or "",display=f.oppDisplay or "",char=f.oppChar or "",wins=0,losses=0,gYou=0,gThem=0,lastTs=f.ts or 0}
+     byOpp[k]=rec;table.insert(oppList,rec)
+    end
+    if rec.char=="" and f.oppChar and f.oppChar~="" then rec.char=f.oppChar end
+    if f.result=="Win" then rec.wins+=1 else rec.losses+=1 end
+    if type(f.grippedBy)=="table" then
+     if f.grippedBy.role=="You" then rec.gYou+=1 elseif f.result=="Loss" then rec.gThem+=1 end
+    end
+    if (f.ts or 0)>rec.lastTs then rec.lastTs=f.ts or 0 end
+   end
+  end
+  table.sort(oppList,function(a,b)
+   local at,bt=a.wins+a.losses,b.wins+b.losses
+   if at~=bt then return at>bt end
+   return a.lastTs>b.lastTs
+  end)
+  local shown=math.min(#oppList,uiState.limit)
+  if shown==0 then
+   ui.Create("TextLabel",{
+    Position=UDim2.fromOffset(0,6),Size=UDim2.new(1,0,0,34),BackgroundTransparency=1,
+    Font=Enum.Font.Gotham,TextSize=10,TextColor3=colors.Muted,Text="No opponents recorded yet.",
+   },listContainer)
+   rowY=46
+  else
+   for idx=1,shown do
+    local rec=oppList[idx]
+    local tot=rec.wins+rec.losses
+    local pct=tot>0 and math.floor((rec.wins/tot)*100+0.5) or 0
+    local rowH=48
+    local row=ui.Create("Frame",{
+     Position=UDim2.fromOffset(0,rowY),Size=UDim2.new(1,0,0,rowH),
+     BackgroundColor3=colors.Surface,BorderSizePixel=0,
+    },listContainer)
+    ui.Create("UICorner",{CornerRadius=UDim.new(0,4)},row)
+    ui.Create("Frame",{Position=UDim2.fromOffset(0,0),Size=UDim2.new(0,3,1,0),BackgroundColor3=rec.wins>=rec.losses and COL_WIN or COL_LOSS,BorderSizePixel=0},row)
+    ui.Create("TextLabel",{
+     Position=UDim2.fromOffset(10,5),Size=UDim2.new(1,-128,0,18),BackgroundTransparency=1,
+     Font=Enum.Font.GothamSemibold,Text=formatIdentity(rec.user,rec.display,rec.char),TextColor3=colors.Text,TextSize=10,
+     TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+    },row)
+    ui.Create("TextLabel",{
+     Position=UDim2.new(1,-118,0,5),Size=UDim2.fromOffset(110,18),BackgroundTransparency=1,
+     Font=Enum.Font.GothamBold,Text=rec.wins.."W - "..rec.losses.."L ("..pct.."%)",
+     TextColor3=rec.wins>=rec.losses and COL_WIN or COL_LOSS,TextSize=10,TextXAlignment=Enum.TextXAlignment.Right,
+    },row)
+    ui.Create("TextLabel",{
+     Position=UDim2.fromOffset(10,25),Size=UDim2.new(1,-76,0,16),BackgroundTransparency=1,
+     Font=Enum.Font.Gotham,Text="Grips: You "..rec.gYou.." · Them "..rec.gThem.." · Last "..formatShortDate(rec.lastTs),
+     TextColor3=colors.Muted,TextSize=9,TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,
+    },row)
+    local fBtn=ui.Button(row,"Fights",0,22,56,function()
+     searchBox.Text=rec.user~="" and rec.user or rec.char
+     uiState.search=lower(trim(searchBox.Text));uiState.view="log";uiState.dirty=true
+    end,colors.Background)
+    fBtn.Position=UDim2.new(1,-62,0,22);fBtn.Size=UDim2.fromOffset(54,20);fBtn.TextSize=9
+    rowY+=rowH+5
+   end
+  end
+  countLabel.Text=shown.." unique opponent"..(shown==1 and "" or "s")
+ end
+
+ listContainer.Size=UDim2.new(1,-28,0,rowY)
+ footerBar.Position=UDim2.fromOffset(14,listTop+rowY+6)
+ histSec.SetHeight(listTop+rowY+42)
+end
+
+-- Periodic housekeeping & live status refresh
+local tickAcc=0
+controller.Connect(run.Heartbeat,function(dt)
+ tickAcc+=dt
+ if tickAcc<0.5 then return end
+ tickAcc=0
+ local now=os.clock()
+ for k,pg in pairs(pendingGrips)do
+  if now-pg.openedAt>GRIP_WATCH_WINDOW then pendingGrips[k]=nil end
+ end
+ for k,e in pairs(engagements)do
+  if now-(e.lastAt or 0)>ENGAGE_WINDOW+10 then engagements[k]=nil end
+ end
+ if page.Visible then
+  local activeNames={}
+  for _,e in pairs(engagements)do
+   if now-(e.lastAt or 0)<=ENGAGE_WINDOW then
+    local info=e.info or {}
+    local sec=math.max(1,math.floor(now-e.startedAt))
+    table.insert(activeNames,formatIdentity(info.user or e.user,info.display,info.char).." ("..sec.."s"..(e.isSpar and " · Spar" or "")..")")
+   end
+  end
+  if #activeNames>0 then
+   liveStatus.Text="In combat: "..table.concat(activeNames,", ")
+   liveStatus.TextColor3=COL_GRIP
+  else
+   liveStatus.Text="Idle · Permanent log saved per account ("..#store.fights.." fights stored)."
+   liveStatus.TextColor3=colors.Muted
+  end
+  if uiState.dirty then rebuildUI() end
+ end
+end)
+
+controller.Connect(localPlayer.OnTeleport,saveStore)
+controller.RegisterCleanup(function()
+ saveStore()
+ for _,list in pairs(charConns)do for _,c in ipairs(list)do pcall(function()c:Disconnect()end) end end
+ for _,list in pairs(playerConns)do for _,c in ipairs(list)do pcall(function()c:Disconnect()end) end end
+end)
+rebuildUI()
 end)()
 if anomalyProfile == 'HunterXEnter' then
 (function()

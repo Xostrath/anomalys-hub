@@ -2853,7 +2853,7 @@ if state.NpcEspEnabled then startWatching() end
 
 end)()
 ;(function()
--- Sparkling Visuals v5.4: Form Mastery reads the profile's FormMastery1-5 with the game's own form names (SP-104). v5.3: CEXP reading saved per account and character (SP-094). v5.2: row cleanup, injuries >=70%, Zeni parser fix and honest Race Potential label (SP-048). Read-only; sends no game requests.
+-- Sparkling Visuals v5.5: Form Mastery & Skill Mastery fix (SP-131): live DataUpdated listener, proper SkillMastery object parsing (fixes table: 0x...), dynamic multi-line row sizing (no truncation), complete side-form list & active/seen form tracking. Read-only; sends no game requests.
 -- Each field reads only a source confirmed in a capture. Unconfirmed fields say so instead of guessing (2026-11-17).
 -- Recorders -> Sparkling Profile Scan finds the sources for the rest.
 local env=(getgenv and getgenv()) or shared
@@ -2862,6 +2862,7 @@ if type(controller)~="table" or controller.Profile~="Sparkling" then return end
 local players=game:GetService("Players")
 local rs=game:GetService("ReplicatedStorage")
 local run=game:GetService("RunService")
+local textService=game:GetService("TextService")
 local ui=controller.UI
 local colors=ui.Colors
 local page=ui.Pages.Visuals
@@ -2928,14 +2929,30 @@ local OWN_ONLY="Hidden (only shown for you)"
 -- Emotion, Strength, Relations, SkillMastery...). Copies are snapshots from different moments, so take the one whose PowerLevel
 -- is closest to the live Character.PowerLevel. Read with next only; rawget lookups missed these tables in scan v2.
 local http=game:GetService("HttpService")
-local profile,profileAt,profileScanning=nil,-math.huge,false
+local profile,profileAt,profileScanning,profileLive=nil,-math.huge,false,false
+local function profileScore(copy)
+ local score=(tonumber(copy.Ki) or 0)+(tonumber(copy.GravityMastery) or 0)
+ for i=1,5 do score+=(tonumber(copy["FormMastery"..i]) or 0) end
+ if type(copy.SkillMastery)=="string" then score+=#copy.SkillMastery*0.001 end
+ return score
+end
+local dataUpdated=rs:FindFirstChild("Requests") and rs.Requests:FindFirstChild("DataUpdated")
+if dataUpdated and dataUpdated:IsA("RemoteEvent") then
+ controller.Connect(dataUpdated.OnClientEvent,function(data)
+  if type(data)~="table" or data.CharacterName==nil then return end
+  local copy={}
+  for key,item in next,data do copy[tostring(key)]=item end
+  profile=copy;profileAt=os.clock();profileLive=true
+ end)
+end
 local function refreshProfile()
  local gc=getgc or env.getgc
  if profileScanning or type(gc)~="function" then return end
  profileScanning=true
+ local startedAt=os.clock()
  task.spawn(function()
   local got,objects=pcall(gc,true)
-  local best,bestGap
+  local best,bestGap,bestScore
   local live=localPlayer.Character and localPlayer.Character:FindFirstChild("PowerLevel")
   live=live and live:IsA("ValueBase") and live.Value or nil
   if got and type(objects)=="table" then
@@ -2955,16 +2972,20 @@ local function refreshProfile()
      end)
      if copy and copy.Emotion~=nil and copy.Trait~=nil then
       local gap=(finite(live) and finite(copy.PowerLevel)) and math.abs(copy.PowerLevel-live) or 0
-      -- Equal gaps (PowerLevel unchanged while meditating): prefer the copy with more Ki, which only rises.
-      if not bestGap or gap<bestGap or gap==bestGap and (tonumber(copy.Ki) or 0)>(tonumber(best.Ki) or 0) then best,bestGap=copy,gap end
+      local score=profileScore(copy)
+      -- Equal gaps: prefer the copy with higher Ki / FormMastery / GravityMastery / SkillMastery.
+      if not bestGap or gap<bestGap or (gap==bestGap and score>bestScore) then best,bestGap,bestScore=copy,gap,score end
      end
     end
    end
   end
-  if best then profile=best end
-  profileAt=os.clock();profileScanning=false
+  -- Never overwrite a live DataUpdated push that arrived while scanning GC.
+  if best and not (profileLive and profileAt>=startedAt) then profile=best;profileAt=os.clock() end
+  if not profile then profileAt=os.clock() end
+  profileScanning=false
  end)
 end
+task.defer(refreshProfile)
 local function own(key)return profile and profile[key] end
 -- Form names per race and trait, copied from the game's Forms Mastery panel source (formNames, grant capture 1795197886 part 2).
 local FORM_NAMES={
@@ -2982,11 +3003,12 @@ local FORM_NAMES={
  Android21={default={"Majin Form"}},
  Janemba={default={"Darkness"}},
 }
--- Side-form tools -> display names. Names from the guide's "Side Forms - <name>" topics; "False SSJ" is the tool name (Forms Scan).
+-- Side-form tools -> display names. Names from GuideTopics ("Side Forms - <name>"), NewTalents and Forms Scan.
 local SIDE_FORMS={["False SSJ"]="False Super Saiyan",["False Super Saiyan"]="False Super Saiyan",["Potential Unleashed"]="Potential Unleashed",
  Kaioken="Kaioken",Enraged="Enraged",["Selflessness State"]="Selflessness State",["Flow State"]="Flow State",["Pure Progress"]="Pure Progress",
- ["Adrenaline Rush"]="Adrenaline Rush",["Majin Mark"]="Majin Mark"}
--- Side-form time in form (SP-108). The game never sends side-form mastery to the client (Forms Watch 1795240453: nothing changed in
+ ["Adrenaline Rush"]="Adrenaline Rush",["Majin Mark"]="Majin Mark",["Data Input"]="Data Input",["Ultra Instinct"]="Ultra Instinct",
+ ["Evil Aura"]="Evil Aura",Wrath="Wrath",Bloodlust="Bloodlust"}
+-- Side-form time in form (SP-108 / SP-131). The game never sends side-form mastery to the client (Forms Watch 1795240453: nothing changed in
 -- ~150 s of FSSJ) and doesn't show it, so this times it locally instead: Character@SideAdd goes above 0 while a side form is on
 -- (0 -> 27013 for FSSJ), and the form is the one whose "<ToolName without spaces>Cooldown" attribute is newest (FalseSSJCooldown).
 -- Seconds are saved per character in sparkling_side_forms_<UserId>.json.
@@ -2996,10 +3018,34 @@ if type(readfile)=="function" then
  local ok,saved=pcall(function()return http:JSONDecode(readfile(sidePath))end)
  if ok and type(saved)=="table" then sideTime.Data=saved end
 end
-local function sideCharacter()return tostring(own("CharacterName") or attr(localPlayer,"CharacterName") or "?")end
+local function sideCharacter()
+ local name=own("CharacterName") or attr(localPlayer,"CharacterName") or localPlayer:GetAttribute("CharacterName")
+ name=(type(name)=="string" and name~="") and name or nil
+ if name and type(sideTime.Data["?"])=="table" then
+  local dest=type(sideTime.Data[name])=="table" and sideTime.Data[name] or {}
+  for formName,sec in pairs(sideTime.Data["?"])do dest[formName]=(tonumber(dest[formName]) or 0)+(tonumber(sec) or 0) end
+  sideTime.Data[name]=dest;sideTime.Data["?"]=nil
+ end
+ return name or "?"
+end
+local function ownedSideForms()
+ local found,list={},{}
+ for _,holder in ipairs({localPlayer:FindFirstChildOfClass("Backpack"),localPlayer.Character})do
+  if holder then
+   for _,tool in ipairs(holder:GetChildren())do
+    local side=tool:IsA("Tool") and SIDE_FORMS[tool.Name]
+    if side and not found[side] then found[side]=true;table.insert(list,side) end
+   end
+  end
+ end
+ table.sort(list)
+ return list
+end
 local function sideFlush()
  if not (sideTime.Active and sideTime.Since) then return end
- local key=sideTime.Key or sideCharacter()
+ local resolved=sideCharacter()
+ local key=(resolved~="?" and resolved) or sideTime.Key or "?"
+ sideTime.Key=key
  local entry=type(sideTime.Data[key])=="table" and sideTime.Data[key] or {}
  entry[sideTime.Active]=(tonumber(entry[sideTime.Active]) or 0)+(os.clock()-sideTime.Since)
  sideTime.Data[key]=entry;sideTime.Since=os.clock()
@@ -3014,7 +3060,10 @@ local function activeSideForm(character)
   local at=tonumber(character:GetAttribute((tool:gsub(" ","")).."Cooldown"))
   if at and (not bestAt or at>bestAt) then best,bestAt=name,at end
  end
- return best or "Unknown side form"
+ if best then return best end
+ local sides=ownedSideForms()
+ if #sides==1 then return sides[1] end
+ return "Unknown side form"
 end
 local function sideChanged(character)
  local on=(tonumber(character:GetAttribute("SideAdd")) or 0)>0
@@ -3043,11 +3092,12 @@ controller.RegisterCleanup(sideFlush)
 local function sideUsage(name)
  local entry=sideTime.Data[sideCharacter()]
  local seconds=(type(entry)=="table" and tonumber(entry[name]) or 0)+((sideTime.Active==name and sideTime.Since) and os.clock()-sideTime.Since or 0)
- local active=sideTime.Active==name and " (on now)" or ""
- if seconds<60 then return (seconds>0 and "under 1 min in form" or "no time tracked yet")..active.." · mastery hidden by the game"end
+ local active=sideTime.Active==name and " (ON)" or ""
+ if seconds<60 then return (seconds>0 and "<1m" or "0m").." tracked"..active end
  local minutes=math.floor(seconds/60)
- return (minutes>=60 and string.format("%dh %dm",minutes//60,minutes%60) or minutes.." min").." in form"..active.." · mastery hidden by the game"
+ return (minutes>=60 and string.format("%dh %dm",minutes//60,minutes%60) or minutes.."m").." tracked"..active
 end
+local seenMaxForm={}
 -- Shared with Auto Meditation (stops at the 400 Ki cap).
 controller.SparklingProfile=function()return profile,profileAt end
 controller.SparklingRefreshProfile=refreshProfile
@@ -3145,7 +3195,20 @@ local FIELDS={
  {Label="Fatigue",Optional=true,Resolve=function(target)return number(value(target,"Fatigue"))end},
  {Label="Focus",Optional=true,Resolve=function(target)return number(value(target,"Focus"))end},
  {Label="Injuries",Optional=true,Resolve=injuries},
- {Label="Form ID",Optional=true,Resolve=function(target)return show(attr(target,"Form"))end},
+ {Label="Form ID",Optional=true,Resolve=function(target)
+  local id=tonumber(attr(target,"Form"))
+  if not finite(id) then return show(attr(target,"Form")) end
+  local slot=math.floor(id)
+  if slot>=1 then
+   local race=tostring((target==localPlayer and own("Race")) or attr(target,"Race") or "")
+   local trait=tostring((target==localPlayer and own("Trait")) or attr(target,"Trait") or "")
+   local races=FORM_NAMES[race]
+   local names=races and (races[trait] or races.default)
+   local formName=names and names[slot]
+   if formName then return slot.." ("..formName..")" end
+  end
+  return show(id)
+ end},
  {Label="God Ki",Optional=true,Resolve=function(target)return show(attr(target,"GodKi"))end},
  {Label="Current Area",Optional=true,Resolve=function(target)return show(value(target,"CurrentArea"))end},
  {Label="Temporary Stats",Optional=true,Resolve=function(target)return replicatedStats(target,"Temp")end},
@@ -3210,8 +3273,8 @@ local FIELDS={
   return number(amount).." · past every listed requirement (120)"
  end},
  -- The game's Forms Mastery panel (client source, grant capture 1795197886 part 2: formNames/pushForms) shows profile FormMastery1-5,
- -- clamped 0-100, named by race and trait from the table below (unknown race/trait: "Form 1".."Form 5"). The SkillMastery JSON list
- -- (always "[]" so far) isn't form mastery; any entries are shown after the forms.
+ -- clamped 0-100, named by race and trait from FORM_NAMES (unknown race/trait: "Form 1".."Form 5").
+ -- Owned main forms (SP-106 / SP-131): default unowned slots start at 1 with @Form=0, so a slot counts once its mastery > 1 or @Form reaches it.
  {Label="Form Mastery",Resolve=function(target)
   if target~=localPlayer then return OWN_ONLY end
   if not profile then return "Loading profile..." end
@@ -3219,37 +3282,65 @@ local FIELDS={
   local trait=tostring(own("Trait") or attr(target,"Trait") or "")
   local races=FORM_NAMES[race]
   local names=races and (races[trait] or races.default) or {"Form 1","Form 2","Form 3","Form 4","Form 5"}
-  local parts={}
-  -- Owned main forms (SP-106): the profile has no unlock list, and a Saiyan still on FSSJ had all five at exactly 1 with
-  -- Character@Form=0 (Forms Scan 1795240246). So a slot counts once its mastery is above 1 or @Form has reached it.
-  local current=tonumber(attr(target,"Form")) or 0
+  local current=math.floor(tonumber(attr(target,"Form")) or 0)
+  local charKey=sideCharacter()
+  if current>(seenMaxForm[charKey] or 0) then seenMaxForm[charKey]=current end
+  local reached=math.max(current,seenMaxForm[charKey] or 0)
+  local lines,hasMain={},false
   for index,name in ipairs(names)do
    if index>5 then break end
    local amount=tonumber(own("FormMastery"..index))
    amount=finite(amount) and math.clamp(amount,0,100) or 0
-   if amount>1 or current>=index then table.insert(parts,name.." "..number(amount).."%")end
-  end
-  if #parts==0 then table.insert(parts,"No main form yet")end
-  -- Side forms are tools (Forms Scan: Backpack "False SSJ", "Potential Unleashed"); their mastery storage isn't found yet.
-  local owned={}
-  for _,holder in ipairs({localPlayer:FindFirstChildOfClass("Backpack"),localPlayer.Character})do
-   if holder then
-    for _,tool in ipairs(holder:GetChildren())do
-     local side=tool:IsA("Tool") and SIDE_FORMS[tool.Name]
-     if side and not owned[side] then owned[side]=true;table.insert(parts,side.." · "..sideUsage(side))end
-    end
+   if amount>1 or reached>=index then
+    hasMain=true
+    table.insert(lines,name.." "..number(amount).."%"..(current==index and " (ON)" or ""))
    end
   end
+  local sides=ownedSideForms()
+  for _,side in ipairs(sides)do
+   table.insert(lines,side.." · "..sideUsage(side))
+  end
+  if not hasMain then
+   if #sides==0 then return "No forms owned yet" end
+   table.insert(lines,"Main form: none yet")
+  end
+  return table.concat(lines,"\n")
+ end},
+ -- SkillMastery is a JSON array of {skillname="...", value=<number>} entries (Forms Scan 1795240246 & FetchData 1795941880).
+ {Label="Skill Mastery",SelfOnly=true,Optional=true,Resolve=function(target)
+  if target~=localPlayer or not profile then return nil end
   local list=decode(own("SkillMastery"))
-  if type(list)=="table" then
-   local skills={}
-   for key,item in pairs(list)do
-    if #skills>=4 then table.insert(skills,"...");break end
-    table.insert(skills,type(key)=="number" and tostring(item) or (tostring(key).." "..tostring(item)))
+  if type(list)~="table" then return nil end
+  local entries={}
+  for key,item in pairs(list)do
+   if type(item)=="table" then
+    local name=item.skillname or item.SkillName or item.name or item.Name
+    local val=tonumber(item.value or item.Value or item.mastery or item.Mastery)
+    if name and tostring(name)~="" then table.insert(entries,{Name=tostring(name),Value=val}) end
+   elseif type(key)=="string" and finite(tonumber(item)) then
+    table.insert(entries,{Name=key,Value=tonumber(item)})
+   elseif type(item)=="string" and item~="" then
+    table.insert(entries,{Name=item,Value=nil})
    end
-   if #skills>0 then table.insert(parts,"Skills: "..table.concat(skills,", "))end
   end
-  return table.concat(parts,", ")
+  if #entries==0 then return nil end
+  table.sort(entries,function(a,b)
+   local av,bv=a.Value or -1,b.Value or -1
+   if av~=bv then return av>bv end
+   return a.Name<b.Name
+  end)
+  local parts={}
+  for index,item in ipairs(entries)do
+   if index>6 then table.insert(parts,"+"..(#entries-6).." more");break end
+   if finite(item.Value) then
+    local v=item.Value
+    local fmt=v%1==0 and tostring(v) or (math.abs(v)<10 and string.format("%.2f",v) or string.format("%.1f",v))
+    table.insert(parts,item.Name.." "..fmt)
+   else
+    table.insert(parts,item.Name)
+   end
+  end
+  return table.concat(parts," · ")
  end},
  -- Trello (Limit Breaking): progress stops at 100k / 250k / 450k / 700k / 1M BP until a bar (right side of the screen) is filled by
  -- fighting. Character@Limit is 0 or 1 across players in the Profile Scan, read here as breaks done; Character.LimitBreak is that bar's
@@ -3355,24 +3446,24 @@ end)
 setOpen(false)
 
 -- Profile rows: label on the left, value on the right.
--- Label column 38%, value column 62%; long values (stats, relationships, mastery) get two-line rows.
-local TALL={["Stats"]=true,["Temporary Stats"]=true,["Injuries"]=true,["Relationships"]=true,["Form Mastery"]=true,["Gravity Mastery"]=true,["Karma"]=true,["Emotion"]=true}
+-- Label column 38%, value column 62%; rows auto-size vertically to fit wrapped multi-line values without truncation.
+local TALL={["Stats"]=true,["Temporary Stats"]=true,["Injuries"]=true,["Relationships"]=true,["Form Mastery"]=true,["Skill Mastery"]=true,["Gravity Mastery"]=true,["Karma"]=true,["Emotion"]=true}
 local section=ui.Section(page,"Profile",0,true)
 section.Frame.LayoutOrder=2
 local values,rowLabels,rowHeights,rowY={},{},{},0
 for index,field in ipairs(FIELDS)do
- local height=(field.Label=="Injuries" or field.Label=="Temporary Stats") and 48 or (TALL[field.Label] and 34 or 22)
+ local height=TALL[field.Label] and 26 or 22
  rowHeights[index]=height
  rowLabels[index]=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,rowY),Size=UDim2.new(.38,-14,0,height),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=11,
-  TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,TextWrapped=true,Text=field.Label},section.Body)
+  TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true,Text=field.Label},section.Body)
  values[index]=ui.Create("TextLabel",{Position=UDim2.new(.38,0,0,rowY),Size=UDim2.new(.62,-14,0,height),BackgroundTransparency=1,Font=Enum.Font.GothamSemibold,TextSize=11,
-  TextColor3=colors.Text,TextXAlignment=Enum.TextXAlignment.Right,TextWrapped=true,TextTruncate=Enum.TextTruncate.AtEnd,Text=""},section.Body)
+  TextColor3=colors.Text,TextXAlignment=Enum.TextXAlignment.Right,TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true,TextTruncate=Enum.TextTruncate.None,Text=""},section.Body)
  rowY+=height
 end
-local availability=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,rowY+4),Size=UDim2.new(1,-28,0,48),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=9,
+local availability=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,rowY+4),Size=UDim2.new(1,-28,0,54),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=9,
  TextWrapped=true,TextColor3=colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
- Text="(?) = likely source, not yet confirmed. Your stats, personality, emotion, mastery and relationships come from your own profile data, which the game only sends to you."},section.Body)
-section.SetHeight(rowY+54)
+ Text="(?) = likely source, not yet confirmed. Side-form mastery is server-only (tracked as time in form). Your stats, personality, emotion, mastery and relationships come from your own profile data."},section.Body)
+section.SetHeight(rowY+60)
 
 local elapsed=0
 controller.Connect(run.Heartbeat,function(dt)
@@ -3380,7 +3471,7 @@ controller.Connect(run.Heartbeat,function(dt)
  if elapsed<.5 or not page.Visible then return end
  elapsed=0
  if not target or target.Parent~=players then target=localPlayer;refreshPicker()end
- -- Re-read the profile while the tab is open: it changes as you play, and a fresh snapshot appears on each update.
+ -- Re-read the profile while the tab is open: live DataUpdated pushes update immediately, GC scan is fallback.
  if os.clock()-profileAt>15 then refreshProfile()end
  local y,hidden=0,{}
  for index,field in ipairs(FIELDS)do
@@ -3390,23 +3481,28 @@ controller.Connect(run.Heartbeat,function(dt)
   local visible=not (target~=localPlayer and (field.SelfOnly or missing or text==OWN_ONLY))
    and not (field.Optional and missing)
   rowLabels[index].Visible=visible;values[index].Visible=visible
-  if visible then
-   rowLabels[index].Position=UDim2.fromOffset(14,y)
-   values[index].Position=UDim2.new(.38,0,0,y)
-   y+=rowHeights[index]
-  elseif not field.Optional then table.insert(hidden,field.Label)end
   if missing then
-   -- CEXP, Form Mastery and Relationships have no source yet; the rest are just absent right now.
    text=target.Character and "Unavailable" or "No character"
   end
   values[index].Text=text
   values[index].TextColor3=(missing or text==OWN_ONLY) and colors.Muted or colors.Text
+  if visible then
+   local availW=values[index].AbsoluteSize.X
+   if availW<80 then availW=220 end
+   local okSize,bounds=pcall(function()return textService:GetTextSize(text,11,Enum.Font.GothamSemibold,Vector2.new(availW,1000))end)
+   local h=math.max(rowHeights[index],(okSize and math.ceil(bounds.Y)+8) or rowHeights[index])
+   rowLabels[index].Size=UDim2.new(.38,-14,0,h)
+   values[index].Size=UDim2.new(.62,-14,0,h)
+   rowLabels[index].Position=UDim2.fromOffset(14,y)
+   values[index].Position=UDim2.new(.38,0,0,y)
+   y+=h
+  elseif not field.Optional then table.insert(hidden,field.Label)end
  end
  availability.Position=UDim2.fromOffset(14,y+4)
- availability.Text=target==localPlayer and "(?) = unconfirmed mapping. Temporary stats are separate; injuries show only at 70%+. Race Potential is not confirmed latent power. / ? = unknown maximum."
+ availability.Text=target==localPlayer and "(?) = unconfirmed mapping. Side-form mastery is server-only (tracked as time in form). Temporary stats are separate; injuries show at 70%+. / ? = unknown max."
   or (not target.Character and "Character unavailable. Stats will return when this player spawns."
    or "Injuries: 70%+ only. Race Potential is not confirmed latent power. / ? = unknown max. "..(#hidden>0 and ("Not available: "..table.concat(hidden,", ")..".") or ""))
- if rowY~=y then rowY=y;section.SetHeight(y+54)end
+ if rowY~=y then rowY=y;section.SetHeight(y+60)end
 end)
 
 -- Recorders: one bounded, read-only scan to locate every requested field.

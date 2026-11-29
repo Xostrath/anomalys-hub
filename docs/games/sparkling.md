@@ -3381,4 +3381,25 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_021055`, SHA-256 verified). **Untested live.**
 
-**Next step:** re-execute the loader and run Auto Shadow v2.10 + Auto Parry v19.1 for 2–3 minutes; check the synced `sparkling_auto_shadow_latest.txt` to verify punches keep rising steadily even while focused and parrying.
+**Next step:** re-execute the loader and run Auto Shadow v2.10 + Auto Parry v19.1 for 2–3 minutes; check the synced `sparkling_auto_shadow_latest.txt` to verify punches keep rising steadily even while focused and parrying. *(Live check `sparkling_auto_shadow_1795943591.txt`: 190 s run, 500 punches, 0 stalls, steady +25–37 PL per 10 s both focused and unfocused.)*
+
+## SP-131 — Visuals v5.5: fix Form Mastery, Skill Mastery (`table: 0x...`), truncation, and live profile sync (2026-11-29)
+
+**User:** "also fix the form mastery in visuals".
+
+**Causes found in Visuals v5.4 (`AnomalysHub.lua` + verified captures `sparkling_forms_scan_latest.txt`, `sparkling_cexp_capture_latest.txt`, `sparkling_grant_sources_1795197886_2.lua`):**
+1. **`SkillMastery` printed `table: 0x...`:** Sparkling stores `SkillMastery` as a JSON array of objects (`[{"skillname":"Aerial Spike","value":0.58125}, {"skillname":"Thrash","value":0.0425}]`). v5.4 checked `type(key)=="number"` and ran `tostring(item)`, printing raw table addresses (`Skills: table: 0x..., table: 0x...`) inside the Form Mastery row.
+2. **Fixed 34 px height + `TextTruncate.AtEnd` cut off the row:** Form Mastery was locked to 2 lines and truncated mid-sentence whenever a side form and skills were present.
+3. **Stale `getgc()` snapshots:** Visuals only scanned `getgc(true)` every 15 s and broke PowerLevel ties by `Ki` alone, missing live `FormMastery1-5` / `SkillMastery` updates pushed on `Requests.DataUpdated.OnClientEvent` (confirmed in `KiMenu` client source `sparkling_grant_sources_1795197886_2.lua` L2359).
+4. **Incomplete side-form list & edge cases:** `SIDE_FORMS` was missing `Data Input`, `Ultra Instinct`, `Evil Aura`, `Wrath`, and `Bloodlust` (from `NewTalents` & `GuideTopics`); `sideCharacter()` did not check `LocalPlayer@CharacterName` or migrate `"?"` entries; `activeSideForm()` returned `"Unknown side form"` when no cooldown attribute matched even if only one side form was owned; detransforming from a newly unlocked main form at mastery `1%` hid it again.
+
+**Implemented / compile-only — Sparkling Visuals v5.5:**
+- **Passive live `Requests.DataUpdated` listener** (read-only, sends zero requests) keeps `profile` up to date in real time, with `getgc(true)` kept as startup bootstrap/fallback and upgraded tie-breaking (`Ki + GravityMastery + sum(FormMastery1..5) + #SkillMastery`).
+- **Clean multi-line `Form Mastery` row:** lists owned main forms with `%` + `(ON)` when active (remembering `seenMaxForm` per character so newly unlocked `1%` forms stay visible after detransforming), followed by owned side forms with concise tracked time (`25m tracked (ON)` / `<1m tracked`), plus all missing side forms added to `SIDE_FORMS`, `"?"` key migration, and sole-tool fallback.
+- **Dedicated `Skill Mastery` row (`SelfOnly`, `Optional`):** properly parses `{skillname, value}` objects sorted descending (`Aerial Spike 0.58 · Thrash 0.04`), eliminating `table: 0x...` and uncluttering Form Mastery.
+- **Named `Form ID` row:** displays `1 (Super Saiyan)` etc. when `@Form >= 1` using `FORM_NAMES` for both self and other players.
+- **Dynamic row height (`TextService:GetTextSize`)** with `TextTruncate.None` on Profile rows so multi-line values never clip or truncate.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader, open Visuals, and verify Form Mastery + Skill Mastery display cleanly without `table: 0x...` or truncation.

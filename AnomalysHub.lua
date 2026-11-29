@@ -8153,15 +8153,14 @@ controller.RegisterCleanup(function()stop("Unloaded.")end)
 
 end)()
 ;(function()
--- Combat page v19.0 / diagnostics v8 (SP-123):
+-- Combat page v19.2 / diagnostics v8.2 (SP-133):
 -- 1) 100% UNIFIED NPC & Player logic/data: identical catalog, range, ping formula, fast-hit rule, heavy adaptation, facing, LOS and focus.
 --    targetKind ("Player" vs "NPC") ONLY gates PvP vs PvE toggles and logs targetType.
 -- 2) Direct Defend (Requests.Action:FireServer("Defend", true/false)) + instant execution inside observe() when delay <= 0:
 --    removes the ~16.5 ms Input.lua task.wait() lag + ~8.3 ms Heartbeat wait (~25 ms saved on every parry).
--- 3) Expanded 48-attack calibrated catalog (added Style E, Style F, fast_atk_1 mined from 127 logs) + runtime ReplicatedStorage.CombatAnimations
---    scanner + Universal "Parry Any Hit" detector + persistent live Auto-Learner (sparkling_learned_attacks.json).
--- 4) Speed-scaled wind-ups (replaces unverified_style_speed which had 99.3% false skips), 360-degree facing, solid-wall-only LOS,
---    and smart own-M1 LightAttack deferral (waits for LightAttack to clear while >= 32 ms margin remains).
+-- 3) Expanded 56-attack calibrated catalog (added Frigid 1-4, Frigid/RightKick heavies, Aerial M1, Vital Strikes; fixed std_2 BaseSpeed=1.15)
+--    + live Heavy telegraph detection (Fill=0.15 / ExplanationMark -> 405 ms Heavy) + HardHit/AerialFX auto-learning + pulse_cooldown micro-defer.
+-- 4) Speed-scaled wind-ups, 360-degree facing, solid-wall-only LOS, and smart own-M1 LightAttack deferral.
 -- 5) Hooks Private GitHub Log Sync (controller.UploadLog) on save/stop.
 local env=(getgenv and getgenv()) or shared
 local controller=env.__AnomalyUniversalController
@@ -8181,15 +8180,25 @@ local ui=controller.UI
 -- Unified Attack Catalog (IDENTICAL for Players and NPCs).
 -- Windup = measured median seconds from ANIM_START to HitOut/impact at BaseSpeed.
 local CATALOG={
- -- Standard combo (Shadow, Thug, Grunt, Player Base)
- ['114493250337466']={Label="std_1",Windup=.233,BaseSpeed=1},
- ['84394230178792'] ={Label="std_2",Windup=.234,BaseSpeed=1},
+ -- Standard combo (Shadow, Thug, Grunt, Player Base; SP-133: BaseSpeed=1.15 verified n=47 on std_2=234ms)
+ ['114493250337466']={Label="std_1",Windup=.203,BaseSpeed=1.15},
+ ['84394230178792'] ={Label="std_2",Windup=.234,BaseSpeed=1.15},
  ['95937874840716'] ={Label="std_3",Windup=.117,BaseSpeed=1,Fast=true},
- ['139487903747364']={Label="std_4",Windup=.084,BaseSpeed=1,Fast=true},
+ ['139487903747364']={Label="std_4",Windup=.084,BaseSpeed=1.15,Fast=true},
  ['131649056441662']={Label="std_5",Windup=.184,BaseSpeed=1},
  -- Shared Heavies (Perfect Counter, adaptive lead shared across NPC & Player)
  ['102483335944327']={Label="std_heavy",Windup=.462,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.055},
  ['126361551838373']={Label="rogue_heavy",Windup=.415,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.035},
+ ['91251993764618'] ={Label="frigid_heavy",Windup=.397,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
+ ['94995897099989'] ={Label="right_kick_heavy",Windup=.405,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
+ -- Frigid Style combo (live-verified PvP SP-133, speed=1.15)
+ ['86285655785088'] ={Label="frigid_1",Windup=.133,BaseSpeed=1.15,Fast=true},
+ ['118066576136558']={Label="frigid_2",Windup=.152,BaseSpeed=1.15},
+ ['95688803360278'] ={Label="frigid_3",Windup=.135,BaseSpeed=1.15,Fast=true},
+ ['105536569256086']={Label="frigid_4",Windup=.097,BaseSpeed=1.15,Fast=true},
+ -- Shared Aerial M1 & Skills (live-verified SP-133)
+ ['93988426833082'] ={Label="aerial_m1",Windup=.397,BaseSpeed=1},
+ ['98676187539693'] ={Label="vital_hit",Windup=.248,BaseSpeed=1,Skill=true,AnyFacing=true},
  -- Warrior Clan Rogue combo (NPC & Player)
  ['78875817992139'] ={Label="rogue_1",Windup=.117,BaseSpeed=1.15,Fast=true},
  ['120572377399879']={Label="rogue_2",Windup=.200,BaseSpeed=1.15},
@@ -8251,7 +8260,7 @@ local NON_ATTACK_IDS={
  ['18151234538']=true,['88418489809399']=true,['107629357392315']=true,['118936983430888']=true,
  ['86136826143473']=true,['111103897133014']=true,['128014478204733']=true,['117004674110397']=true,
  ['86878004337726']=true,['111852511691817']=true,['76617638083368']=true,['92547490602473']=true,
- ['93988426833082']=true,['18712501965']=true,['88670347816269']=true,
+ ['18712501965']=true,['88670347816269']=true,
  ['18247765907']=true,['86003584222661']=true,['105761232548151']=true,['81750611203227']=true,
 }
 -- Auto-discovered animations from ReplicatedStorage (gated by actorHasAttackMarker + length 0.20..1.80 + 2-whiff auto-ignore).
@@ -8350,6 +8359,8 @@ local lastCounterNotice,lastDamageAt
 local opponentCandidates={}
 local watched,pending,seen={},{},setmetatable({},{__mode="k"})
 local recentActorAnims={} -- [actorId] = list of {At, Id, Speed, Length, Mapped}
+local actorHeavyFlash={}  -- [actorId] = last Fill=0.15 / ExplanationMark timestamp (heavy telegraph)
+local actorSkillFlash={}  -- [actorId] = last SkillFire timestamp (distinguishes skills from heavies)
 local universalWhiffs={}  -- [id] = consecutive whiff count
 local sessionIgnored={}   -- [id] = true after 2 clean whiffs
 local pendingUniversal={} -- recent universal presses waiting for outcome
@@ -8421,10 +8432,10 @@ local function scanGameAnimations()
       elseif not CATALOG[id] and not NON_ATTACK_IDS[id] and not DISCOVERED[id] then
        local isAtk=src.InCombat or hasWord(fullLower,ATK_WORDS) or lowerName:match("%d$")~=nil
        if isAtk then
-        local isHeavy=lowerName:find("heavy",1,true)~=nil or lowerName:find("m2",1,true)~=nil or lowerName:find("slam",1,true)~=nil or lowerName:find("break",1,true)~=nil
-        local windup=isHeavy and .380 or .210
+        local isHeavy=lowerName:find("heavy",1,true)~=nil or lowerName:find("crit",1,true)~=nil or lowerName:find("m2",1,true)~=nil or lowerName:find("slam",1,true)~=nil or lowerName:find("break",1,true)~=nil
+        local windup=isHeavy and .405 or .210
         DISCOVERED[id]={Label="rs_"..obj.Name:gsub("[^%w_]",""):sub(1,24),Windup=windup,BaseSpeed=1,Heavy=isHeavy,AnyFacing=isHeavy,Discovered=true}
-        if isHeavy then heavyLead[id]=.045 end
+        if isHeavy then heavyLead[id]=.040 end
         addedAtk+=1
         if #discoveredLog<60 then table.insert(discoveredLog,obj.Name.."="..id..(isHeavy and "(H)" or "")) end
        end
@@ -8514,10 +8525,10 @@ end
 local function report(reason)
  if not session then return nil end
  local catalogCount=0;for _ in pairs(CATALOG) do catalogCount+=1 end
- return "SPARKLING AUTO PARRY DIAGNOSTICS v8.1 // UNIFIED v19.1\n"
+ return "SPARKLING AUTO PARRY DIAGNOSTICS v8.2 // UNIFIED v19.2\n"
   .."session="..session.Id.." place="..game.PlaceId.." universe="..game.GameId.." unix="..session.Unix.." localClock="..session.Started
   .."\nHISTORY="..session.Path
-  .."\nConfig: mode=unified_v19.1 scope=identical_npc_and_player catalogSize="..catalogCount
+  .."\nConfig: mode=unified_v19.2 scope=identical_npc_and_player catalogSize="..catalogCount
   .." range="..settings.Range.." watchRange="..math.max(34,settings.Range+12)
   .." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
   .." instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit)
@@ -8849,7 +8860,14 @@ local function executeCue(cue,now)
   end
   reason="counter_cooldown"
  end
- if not reason and now<nextPulse then reason="pulse_cooldown" end
+ if not reason and now<nextPulse then
+  if nextPulse-now<=.06 and nextPulse<cue.Expires and cue.Deferrals<4 then
+   cue.Deferrals+=1;cue.At=nextPulse
+   log("DEFER","reason=pulse_cooldown untilLocal="..cue.At.." "..detail)
+   return "defer"
+  end
+  reason="pulse_cooldown"
+ end
  if reason then skip(reason,"stage=execute "..detail);return "done" end
 
  log("CUE_ACCEPTED","scope=unified_v19 label="..tostring(cue.Label).." via="..(settings.InstantDefend and "remote" or "vim").." offsetMs="..settings.TimingOffsetMs.." holdMs="..settings.HoldMs.." "..detail)
@@ -8940,18 +8958,25 @@ local function observe(model,track)
   local lng=type(track.Length)=="number" and track.Length==track.Length and track.Length or 0
   if not track.Looped and phase<=.15 and spd>=.35 and lng>=.20 and lng<=1.80 and actorHasAttackMarker(model) then
    universal=true
+   local heavyTelegraph=(actorHeavyFlash[actId] and now-actorHeavyFlash[actId]<=.06) and not (actorSkillFlash[actId] and now-actorSkillFlash[actId]<=.06)
    if disc then
     baseWindup=disc.Windup;baseSpd=disc.BaseSpeed or 1
+    isHeavy=disc.Heavy==true or heavyTelegraph
+    if heavyTelegraph and not disc.Heavy then baseWindup=.405;baseSpd=1;if not heavyLead[id] then heavyLead[id]=.040 end end
     windup=baseWindup*(baseSpd/math.clamp(spd,.35,3.0))
-    isHeavy=disc.Heavy==true
     label=disc.Label
-    detail=detail.." trial=discovered_guarded"
+    detail=detail.." trial=discovered_guarded"..(heavyTelegraph and " heavyTelegraph=true" or "")
    else
-    windup=math.clamp((lng/spd)*.40,.12,.38)
-    baseWindup=windup;baseSpd=spd
-    isHeavy=windup>=.34
+    if heavyTelegraph then
+     windup=.405;baseWindup=.405;baseSpd=1;isHeavy=true
+     if not heavyLead[id] then heavyLead[id]=.040 end
+    else
+     windup=math.clamp((lng/spd)*.40,.12,.38)
+     baseWindup=windup;baseSpd=spd
+     isHeavy=windup>=.34
+    end
     label="universal_"..id:sub(-4)
-    detail=detail.." trial=universal_any_hit estWindupMs="..math.floor(windup*1000+.5)
+    detail=detail.." trial=universal_any_hit estWindupMs="..math.floor(windup*1000+.5)..(heavyTelegraph and " heavyTelegraph=true" or "")
    end
    anyFacing=isHeavy
   else
@@ -9153,7 +9178,7 @@ local function start()
   Recent={},Pulses={},InputSerial=0,DefendSerial=0,DefendCalls={},DefendCallOrder={},
   Damage=0,OtherCounters=0,PossibleParried=0,State={},NextState=0,NextClock=0,NextSave=os.clock()+5,Gate=nil}
  attempts=0;observedCounters=0;lastDamageAt=nil;lastLocalAttack=-math.huge;lastCounterNotice=nil
- table.clear(opponentCandidates);table.clear(recentActorAnims);table.clear(pendingUniversal)
+ table.clear(opponentCandidates);table.clear(recentActorAnims);table.clear(pendingUniversal);table.clear(actorHeavyFlash);table.clear(actorSkillFlash)
  enabled=true;ownCharacter=player.Character;nextScan=0;nextPulse=0
  seen=setmetatable({},{__mode="k"})
  button.Text="Auto Parry: ON"
@@ -9351,7 +9376,7 @@ local function update(dt)
    if res~="defer" then table.remove(pending,i) end
   end
  end
- status.Text=string.format("AUTO PARRY v19.1 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
+ status.Text=string.format("AUTO PARRY v19.2 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
   settings.InstantDefend and "Instant Defend" or "Key F",attempts,observedCounters,session.PossibleParried)
 end
 controller.Connect(run.Heartbeat,function(dt)
@@ -9383,10 +9408,32 @@ if effects and effects:IsA("RemoteEvent") then controller.Connect(effects.OnClie
  local modelId=typeof(model)=="Instance" and actor(model) or "none"
  log("EFFECT","kind="..sample(kind).." actor="..modelId.." self="..tostring(model==player.Character).." message="..sample(message))
 
- -- Live auto-learning from any enemy HitOut!
- if message=="HitOut" and model~=player.Character and modelId~="none" then
+ -- Live Heavy telegraph detection (Fill=0.15 / ExplanationMark without SkillFire) & skill marker tracking.
+ if model~=player.Character and modelId~="none" then
+  if message=="SkillFire" then
+   actorSkillFlash[modelId]=now
+  elseif message=="ExplanationMark" or (kind=="Fill" and message==0.15) then
+   actorHeavyFlash[modelId]=now
+   if not (actorSkillFlash[modelId] and now-actorSkillFlash[modelId]<=.06) then
+    for _,cue in ipairs(pending) do
+     if cue.Universal and not cue.Heavy and actor(cue.Model)==modelId and now-cue.SeenAt<=.06 then
+      cue.Heavy=true;cue.AnyFacing=true;cue.BaseWindup=.405;cue.BaseSpeed=1;cue.Windup=.405
+      if not heavyLead[cue.Id] then heavyLead[cue.Id]=.040 end
+      local pSec=(settings.PingComp and currentPing() or 100)/1000
+      local lat=settings.InstantDefend and .002 or .020
+      local newAt=cue.SeenAt+math.max(0,.405-pSec-(heavyLead[cue.Id] or .040)-lat+settings.TimingOffsetMs/1000)
+      cue.At=newAt;cue.DueAt=newAt;cue.Expires=math.max(cue.Expires,cue.SeenAt+.55)
+      log("HEAVY_PROMOTED","cue="..cue.Serial.." actor="..modelId.." id="..tostring(cue.Id).." newDelayMs="..math.floor(math.max(0,newAt-cue.SeenAt)*1000+.5))
+     end
+    end
+   end
+  end
+ end
+
+ -- Live auto-learning from any enemy HitOut, HardHit (heavies), or AerialFX!
+ if model~=player.Character and modelId~="none" and (message=="HitOut" or kind=="HardHit" or message=="AerialFX") then
   lastHitOutActor=modelId;lastHitOutAt=now
-  learnFromImpact(modelId,now,false)
+  learnFromImpact(modelId,now,kind=="HardHit")
   for _,pu in ipairs(pendingUniversal) do if pu.Actor==modelId then pu.Resolved=true;universalWhiffs[pu.Id]=0 end end
  end
 

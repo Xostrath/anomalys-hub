@@ -3423,3 +3423,27 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader, open **Fight Profile**, and verify automatic recording on a spar or PvP fight (and grip attribution if gripped).
+
+## SP-133 — Auto Parry v19.2: live v19.1 log review (9 PvP/PvE sessions) + Frigid/Heavy/Aerial M1 catalog + Live Heavy Telegraph + pulse_cooldown defer (2026-11-29)
+
+**User:** "more ap test for you" (9 live v19.1 sessions `1795977791`–`1795984271`, both PvP vs `yinshul1` Frigid style and PvE vs Shadow / EXWolfFang NPCs).
+
+**Evidence (Verified from 9 live v19.1 logs, 162 presses total):**
+- **PvE hit performance:** **94.3% Counter rate** (`66 COUNTER / 0 BLOCK / 4 BLUNT` on hit), `0.00 ms` median `apiDownAge` on Instant Defend, `rogue_heavy` **7/9 Perfect Counters**.
+- **PvP hit performance:** **60.0% Counter rate** (`9 COUNTER / 0 BLOCK / 6 BLUNT` on hit) — every PvP miss came from specific fixable causes:
+  1. **Heavy/Critical attacks misclassified at 210 ms:** `rs_FrigidCritical` (`91251993764618`, `396.6 ms`) and `rs_RightKick` (`94995897099989`, `n=3`, med `405.1 ms`) both emit `Fill=0.15` + `ExplanationMark` at `ANIM_START` and hit with `HardHit` ~400 ms later. `CATALOG_SCAN` didn't match `"crit"` and gave both `210 ms`, pressing ~190 ms too early; `learnFromImpact` only listened to `HitOut` (not `HardHit`), so Heavies never auto-learned.
+  2. **Frigid M1 combo `Frigid3` & `Frigid4` too late on generic `DISCOVERED` windup:** `Frigid3` (`95688803360278`, med `135.1 ms @ 1.15x`) and `Frigid4` (`105536569256086`, med `97.3 ms @ 1.15x`) got `183 ms` generic windups and delayed 46–49 ms before pressing (`netLead = 8 ms` and `-14 ms` → Blunt; `Frigid4` immediately countered once `AUTO_LEARNED` pressed at `age=0ms`).
+  3. **Aerial M1 (`93988426833082`, `AerialFX`, `n=2`, `397.2 ms`) was accidentally in `NON_ATTACK_IDS`**, causing unparried Blunts.
+  4. **`std_2` (`84394230178792`) double-divided by `1.15`:** measured `234.0 ms` (`n=47`) **at `speed=1.15`**, but `CATALOG` had `BaseSpeed=1`, shifting it 31 ms too early (`203 ms`).
+  5. **`pulse_cooldown` dropped a queued `rogue_heavy` with `0.8 ms` remaining** (`1795984271 t=2.8620`, `pulseRemaining=0.0008`).
+  6. **`rs_VitalHit` (`98676187539693`, "Vital Strikes!") hits at `248 ms`** (`243–254 ms`), 38 ms later than its `210 ms` guess.
+
+**Implemented / compile-only — Auto Parry v19.2 (diagnostics v8.2):**
+- **Expanded 56-attack calibrated `CATALOG`:** promoted live-verified `frigid_1` (`86285655785088`, `0.133 @ 1.15x`), `frigid_2` (`118066576136558`, `0.152 @ 1.15x`), `frigid_3` (`95688803360278`, `0.135 @ 1.15x`), `frigid_4` (`105536569256086`, `0.097 @ 1.15x`), `frigid_heavy` (`91251993764618`, `0.397` Heavy), `right_kick_heavy` (`94995897099989`, `0.405` Heavy), `aerial_m1` (`93988426833082`, `0.397`, removed from `NON_ATTACK_IDS`), and `vital_hit` (`98676187539693`, `0.248`). Fixed `std_2` `BaseSpeed = 1.15` (and aligned `std_1 = 0.203 @ 1.15x`, `std_4 = 0.084 @ 1.15x`).
+- **Live Universal Heavy Telegraph Detector:** tracks `Fill=0.15` / `ExplanationMark` (excluding `SkillFire`) per actor; automatically classifies any uncataloged / `DISCOVERED` animation starting within `60 ms` as **`Heavy = true, Windup = 0.405 s`** (including upgrading already-queued `pending` cues when the telegraph arrives 1 ms after `ANIM_START`), and adds `"crit"` to `CATALOG_SCAN` heavy detection (`0.405 s`).
+- **Expanded live auto-learning:** `learnFromImpact` now also hooks `HardHit` (`heavy=true`) and `AerialFX` in addition to `HitOut`, so unseen Heavies and Aerial M1s auto-learn on first hit.
+- **`pulse_cooldown` micro-defer:** defers cues when `nextPulse - now <= 60 ms` instead of skipping cues with sub-millisecond cooldown left.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader and run another PvP + PvE test to verify Frigid M1s, Heavies, Aerial M1, and `std_2` counter rates.

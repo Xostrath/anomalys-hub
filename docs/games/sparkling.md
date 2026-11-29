@@ -3252,3 +3252,22 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Next step:**
 1. Create a private GitHub repo (e.g. `Xostrath/anomalys-hub-logs`) and fine-grained PAT (`Contents: Read & Write` on that repo only), paste into **Recorders -> Private GitHub Log Sync**, and click **Save & Test Repo**.
 2. Reload the hub and test Auto Parry v19.0 against NPCs (Shadow, Waves, Rogues) and Players. Inspect the uploaded v8 log for `CATALOG_SCAN`, `AUTO_LEARNED`, `DEFEND_REQUEST` (`association=direct_remote`), `own_light_attack` deferrals, and PvP/PvE counter rates.
+
+## SP-124 — Live v19.0 verification via Private GitHub Log Sync; Auto Parry v19.1 fixes discovered false triggers, M2 hold, and mid-swing speed scaling (2026-11-28)
+
+**Evidence (Live-verified from private-repo synced history `sparkling_auto_parry_1795933166`, place `110405289082842`, 30.0 s, v19.0 Unified, compared against preceding v18.10 history `1795933083`, 80.9 s; raw captures stay in private logs repo):**
+- **Private GitHub Log Sync — live-verified:** uploaded 7 log files (`latest` and `history`) to the user's verified private logs repository with zero errors.
+- **Instant Defend (`direct_remote`) — live-verified:** 9/9 `DEFEND_REQUEST` events fired with `association=direct_remote`, `apiDownAge` median **0.14 ms** (max 0.25 ms), down from 16.5 ms median on key `F`. Zero runtime errors (`ERRORS=0`).
+- **Real-attack counters — live-verified:** `std_1` 2/3, `std_2` 1/1, fast `std_3` **1/1** countered; `DEFER reason=own_light_attack` fired 5 times and waited for `LightAttack` to clear. Only **1** `damageEvents` / `selfBlunt` in 30 s (vs 38 damage events / 28 self Blunts in the preceding v18.10 run `1795933083`).
+- **Two issues caught in the live v19.0 log:**
+  1. **Unconditional `CATALOG_SCAN` caused 4 whiffs:** `scanGameAnimations()` added 349 `ReplicatedStorage.CombatAnimations` animations straight into `CATALOG`, including victim/weave animations (`rs_Wivel1` length 0.133 s ×2, `rs_Downed` length 5.0 s ×1, `rs_Downslammed` ×1), each costing a 5 s Counter cooldown.
+  2. **The 1 Blunt on `std_1` (`t=13.64`):** caused by (a) an unheld `MouseButton2` sent 37 ms before `Defend` (`holdClick` only held `MouseButton1` and `AerialM1`), and (b) `track.Speed` changing from `1.000` at `ANIM_START` to `1.150` one frame later (`AdjustSpeed` replicated after `AnimationPlayed`).
+
+**Implemented / compile-only — Auto Parry v19.1:**
+- **Guarded `DISCOVERED` animations:** `scanGameAnimations()` now puts auto-discovered animations into `DISCOVERED` (separate from calibrated `CATALOG`), requiring `actorHasAttackMarker(model)`, `not track.Looped`, and `track.Length` in `0.20..1.80 s`, plus the 2-whiff `UNIVERSAL_IGNORED` auto-filter. Expanded `NON_ATK_WORDS` + past-participle victim filter (`*ed`), and blacklisted `18247765907` (`Wivel1`), `86003584222661` (`Downed`), `105761232548151`, and `81750611203227`.
+- **Hold `MouseButton2` during parry windows:** `holdClick` now holds `MouseButton1`, `AerialM1`, and `MouseButton2` while `HoldClicks` is active.
+- **Live `track.Speed` rescaling:** `update()` and `executeCue()` detect mid-animation `track.Speed` changes (>0.04) and pull `cue.At` / `cue.Windup` forward immediately.
+
+**Checks:** **compile only for v19.1** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261128_232330` and SHA-256 verified). **v19.1 untested live.**
+
+**Next step:** re-execute the loader (Volt locally or public loader on PC 2), run a longer PvE + PvP fight on v19.1, and inspect the auto-synced v8.1 log to confirm zero `rs_*` victim whiffs and measure PvE + PvP counter rates.

@@ -2129,7 +2129,7 @@ local function holdClick(source, self, ...)
 	local untilAt = probe.HoldUntil
 	if type(untilAt) ~= "number" or os.clock() >= untilAt or not source:find("FireServer", 1, true) then return false end
 	local ok, held = pcall(function(first)
-		return (first == "MouseButton1" or first == "AerialM1") and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
+		return (first == "MouseButton1" or first == "AerialM1" or first == "MouseButton2") and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
 	end, ...)
 	return ok and held == true
 end
@@ -8004,7 +8004,10 @@ local NON_ATTACK_IDS={
  ['86136826143473']=true,['111103897133014']=true,['128014478204733']=true,['117004674110397']=true,
  ['86878004337726']=true,['111852511691817']=true,['76617638083368']=true,['92547490602473']=true,
  ['93988426833082']=true,['18712501965']=true,['88670347816269']=true,
+ ['18247765907']=true,['86003584222661']=true,['105761232548151']=true,['81750611203227']=true,
 }
+-- Auto-discovered animations from ReplicatedStorage (gated by actorHasAttackMarker + length 0.20..1.80 + 2-whiff auto-ignore).
+local DISCOVERED={}
 
 -- Shared heavy lead adaptation (unified across NPC & Player, keyed by animation ID).
 local heavyLead={}
@@ -8125,10 +8128,23 @@ local function log(event,detail)
 end
 
 -- Runtime ReplicatedStorage.CombatAnimations & ReplicatedStorage Animation scanner.
-local NON_ATK_WORDS={"idle","run","walk","fly","dodge","dash","land","fall","jump","climb","swim","block","parry","counter","guard","stun","hurt","hitreact","knock","ragdoll","sleep","meditat","charge","emote","pose","sit","grip","eat","aura","transform","roar","taunt","weave","vanish","spawn","intro","defend","float","hover","sprint","slide","turn","breathe","stand"}
-local ATK_WORDS={"attack","combo","m1","m2","heavy","punch","kick","slash","strike","swing","aerial","downslam","uppercut","claw","rush","lunge","slam","chop","elbow","knee","grab","throw","smash","barrage","jab","hook","cross","hit"}
+local NON_ATK_WORDS={
+ "idle","run","walk","fly","dodge","dash","land","fall","jump","climb","swim","block","parry","counter","guard",
+ "stun","hurt","hitreact","knock","ragdoll","sleep","meditat","charge","emote","pose","sit","grip","eat","aura",
+ "transform","roar","taunt","weave","wivel","vanish","spawn","intro","defend","float","hover","sprint","slide",
+ "turn","breathe","stand","downed","slammed","striked","carried","carrying","bounce","awaken","flare","beam",
+ "blast","victim","target","hitby","pushed","thrown","launched","clashed","clash","broken","death","die",
+ "revive","portal","teleport","cutscene","dance","fusion","oozaru","giant","damaged","react","flinch","parried",
+}
+local ATK_WORDS={"attack","combo","m1","m2","heavy","punch","kick","slash","strike","swing","aerial","downslam","uppercut","claw","rush","lunge","slam","chop","elbow","knee","grab","throw","smash","barrage","jab","cross"}
 local function hasWord(str,list)
  for _,w in ipairs(list) do if str:find(w,1,true) then return true end end
+ return false
+end
+local function isPassiveVictimName(lowerName)
+ if hasWord(lowerName,NON_ATK_WORDS) then return true end
+ -- Names ending in past-participle victim suffixes (e.g. Downed, Downslammed, PunishStriked, Grabbed, Stunned)
+ if lowerName:match("ed$") and not lowerName:match("speed") then return true end
  return false
 end
 local function scanGameAnimations()
@@ -8152,14 +8168,14 @@ local function scanGameAnimations()
       local lowerName=obj.Name:lower()
       local parentName=obj.Parent and obj.Parent.Name:lower() or ""
       local fullLower=parentName.."/"..lowerName
-      if hasWord(lowerName,NON_ATK_WORDS) or hasWord(parentName,{"idle","emote","pose","movement","fly","dodge"}) then
+      if isPassiveVictimName(lowerName) or hasWord(parentName,{"idle","emote","pose","movement","fly","dodge","awaken","cutscene"}) then
        if not CATALOG[id] then NON_ATTACK_IDS[id]=true;addedNon+=1 end
-      elseif not CATALOG[id] and not NON_ATTACK_IDS[id] then
+      elseif not CATALOG[id] and not NON_ATTACK_IDS[id] and not DISCOVERED[id] then
        local isAtk=src.InCombat or hasWord(fullLower,ATK_WORDS) or lowerName:match("%d$")~=nil
        if isAtk then
         local isHeavy=lowerName:find("heavy",1,true)~=nil or lowerName:find("m2",1,true)~=nil or lowerName:find("slam",1,true)~=nil or lowerName:find("break",1,true)~=nil
         local windup=isHeavy and .380 or .210
-        CATALOG[id]={Label="rs_"..obj.Name:gsub("[^%w_]",""):sub(1,24),Windup=windup,BaseSpeed=1,Heavy=isHeavy,AnyFacing=isHeavy,Discovered=true}
+        DISCOVERED[id]={Label="rs_"..obj.Name:gsub("[^%w_]",""):sub(1,24),Windup=windup,BaseSpeed=1,Heavy=isHeavy,AnyFacing=isHeavy,Discovered=true}
         if isHeavy then heavyLead[id]=.045 end
         addedAtk+=1
         if #discoveredLog<60 then table.insert(discoveredLog,obj.Name.."="..id..(isHeavy and "(H)" or "")) end
@@ -8170,7 +8186,7 @@ local function scanGameAnimations()
    end
   end
  end
- log("CATALOG_SCAN","addedAttacks="..addedAtk.." addedNonAttacks="..addedNon.." sample=["..table.concat(discoveredLog,",").."]")
+ log("CATALOG_SCAN","addedDiscovered="..addedAtk.." addedNonAttacks="..addedNon.." sample=["..table.concat(discoveredLog,",").."]")
  return addedAtk,addedNon
 end
 
@@ -8250,10 +8266,10 @@ end
 local function report(reason)
  if not session then return nil end
  local catalogCount=0;for _ in pairs(CATALOG) do catalogCount+=1 end
- return "SPARKLING AUTO PARRY DIAGNOSTICS v8 // UNIFIED v19.0\n"
+ return "SPARKLING AUTO PARRY DIAGNOSTICS v8.1 // UNIFIED v19.1\n"
   .."session="..session.Id.." place="..game.PlaceId.." universe="..game.GameId.." unix="..session.Unix.." localClock="..session.Started
   .."\nHISTORY="..session.Path
-  .."\nConfig: mode=unified_v19 scope=identical_npc_and_player catalogSize="..catalogCount
+  .."\nConfig: mode=unified_v19.1 scope=identical_npc_and_player catalogSize="..catalogCount
   .." range="..settings.Range.." watchRange="..math.max(34,settings.Range+12)
   .." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
   .." instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit)
@@ -8436,7 +8452,7 @@ parrySection.Frame.LayoutOrder=1
 local card=parrySection.Body
 local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,252),Size=UDim2.new(1,-28,0,54),BackgroundTransparency=1,
  Font=Enum.Font.Gotham,TextSize=10,TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
- Text="Off. v19.0 Unified: identical NPC & Player rules/data, instant Defend (skips ~25 ms F delay), 48+ calibrated attacks, CombatAnimations auto-scan, Universal Any-Hit + Auto-Learner."},card)
+ Text="Off. v19.1 Unified: identical NPC & Player rules/data, instant Defend (0.14 ms verified), guarded CombatAnimations scan, M1+M2 punch hold, live speed rescaling, Universal + Auto-Learn."},card)
 
 local function release(reason,force)
  if not held then return true end
@@ -8554,6 +8570,14 @@ local function executeCue(cue,now)
  end
  reason=reason or (not valid and geometryReason)
 
+ -- Recompute windup if track.Speed changed after AnimationPlayed (Roblox replicates AdjustSpeed 1 frame late!).
+ if cue.BaseWindup and cue.Track and type(cue.Track.Speed)=="number" and cue.Track.Speed==cue.Track.Speed and cue.Track.Speed>.35 then
+  local liveEff=math.clamp(cue.Track.Speed,.35,3.0)
+  if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 then
+   cue.LastSpeed=liveEff
+   cue.Windup=cue.BaseWindup*((cue.BaseSpeed or 1)/liveEff)
+  end
+ end
  -- Smart own-M1 LightAttack deferral: wait for LightAttack to clear while we still have >= 32 ms margin left!
  if not reason and not cue.Heavy and isOwnLightAttacking() then
   local pSec=(settings.PingComp and currentPing() or 100)/1000
@@ -8652,29 +8676,38 @@ local function observe(model,track)
  if not track.IsPlaying or spd<=.1 then skip("track_not_playing","stage=observe "..detail);return end
 
  local cat=CATALOG[id]
+ local disc=not cat and DISCOVERED[id] or nil
  local universal=false
- local windup,isHeavy,anyFacing,label
+ local windup,baseWindup,baseSpd,isHeavy,anyFacing,label
  if cat then
-  local baseSpd=cat.BaseSpeed or 1
+  baseWindup=cat.Windup;baseSpd=cat.BaseSpeed or 1
   local effSpd=math.clamp(spd,.35,3.0)
-  windup=cat.Windup*(baseSpd/effSpd)
-  -- Subtract already-elapsed animation phase if track started late
+  windup=baseWindup*(baseSpd/effSpd)
   if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/effSpd) end
   isHeavy=cat.Heavy==true
   anyFacing=cat.AnyFacing==true or isHeavy
   label=cat.Label
  elseif settings.ParryAnyHit and not sessionIgnored[id] then
-  -- Universal Any-Hit fallback: non-looped fresh animation on an actor with an active combat marker!
+  -- Universal / Discovered fallback: requires active combat marker on attacker + non-looped + attack-length 0.20..1.80s!
   local lng=type(track.Length)=="number" and track.Length==track.Length and track.Length or 0
-  if not track.Looped and phase<=.15 and spd>=.35 and lng>=.15 and lng<=2.2 and actorHasAttackMarker(model) then
+  if not track.Looped and phase<=.15 and spd>=.35 and lng>=.20 and lng<=1.80 and actorHasAttackMarker(model) then
    universal=true
-   windup=math.clamp((lng/spd)*.40,.12,.38)
-   isHeavy=windup>=.34
+   if disc then
+    baseWindup=disc.Windup;baseSpd=disc.BaseSpeed or 1
+    windup=baseWindup*(baseSpd/math.clamp(spd,.35,3.0))
+    isHeavy=disc.Heavy==true
+    label=disc.Label
+    detail=detail.." trial=discovered_guarded"
+   else
+    windup=math.clamp((lng/spd)*.40,.12,.38)
+    baseWindup=windup;baseSpd=spd
+    isHeavy=windup>=.34
+    label="universal_"..id:sub(-4)
+    detail=detail.." trial=universal_any_hit estWindupMs="..math.floor(windup*1000+.5)
+   end
    anyFacing=isHeavy
-   label="universal_"..id:sub(-4)
-   detail=detail.." trial=universal_any_hit estWindupMs="..math.floor(windup*1000+.5)
   else
-   skip("unmapped_animation",detail);return
+   skip(disc and "discovered_no_attack_marker" or "unmapped_animation",detail);return
   end
  else
   skip("unmapped_animation",detail);return
@@ -8715,7 +8748,7 @@ local function observe(model,track)
  if #pending>=10 then skip("queue_full",detail);return end
 
  local cue={
-  Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,
+  Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,BaseWindup=baseWindup,BaseSpeed=baseSpd,LastSpeed=math.clamp(spd,.35,3.0),
   At=rangeWait and now+.02 or now+delay,DueAt=now+delay,SeenAt=now,
   Expires=now+math.max(.28,delay+.12,isHeavy and .48 or 0),
   Deferrals=0,RangeUntil=rangeWait and now+.08 or nil,RangeChecks=0,
@@ -9053,12 +9086,24 @@ local function update(dt)
  if now>=nextScan then nextScan=now+.2;sync() end
  for i=#pending,1,-1 do
   local cue=pending[i]
+  if cue.BaseWindup and not cue.RangeUntil and cue.Track and type(cue.Track.Speed)=="number" and cue.Track.Speed==cue.Track.Speed and cue.Track.Speed>.35 then
+   local liveEff=math.clamp(cue.Track.Speed,.35,3.0)
+   if math.abs(liveEff-(cue.LastSpeed or liveEff))>.04 then
+    cue.LastSpeed=liveEff
+    cue.Windup=cue.BaseWindup*((cue.BaseSpeed or 1)/liveEff)
+    local pSec=(settings.PingComp and currentPing() or 100)/1000
+    local lat=settings.InstantDefend and .002 or .020
+    local leadT=cue.Heavy and (heavyLead[cue.Id] or .045) or TARGET_NET_LEAD
+    local newAt=cue.SeenAt+math.max(0,cue.Windup-pSec-leadT-lat+settings.TimingOffsetMs/1000)
+    if newAt<cue.At then cue.At=newAt;cue.DueAt=newAt end
+   end
+  end
   if now>=cue.At then
    local res=executeCue(cue,now)
    if res~="defer" then table.remove(pending,i) end
   end
  end
- status.Text=string.format("AUTO PARRY v19.0 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
+ status.Text=string.format("AUTO PARRY v19.1 UNIFIED · %s · %d attempts · %d self counters\n%d opponent parries · diagnostics recording",
   settings.InstantDefend and "Instant Defend" or "Key F",attempts,observedCounters,session.PossibleParried)
 end
 controller.Connect(run.Heartbeat,function(dt)

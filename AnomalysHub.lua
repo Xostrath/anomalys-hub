@@ -2131,7 +2131,7 @@ local function holdClick(source, self, ...)
 	local untilAt = probe.HoldUntil
 	if type(untilAt) ~= "number" or os.clock() >= untilAt or not source:find("FireServer", 1, true) then return false end
 	local ok, held = pcall(function(first)
-		return (first == "MouseButton1" or first == "AerialM1" or first == "MouseButton2") and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
+		return (first == "MouseButton1" or first == "AerialM1" or first == "MouseButton2" or first == "Rush") and self.Name == "Action" and self.Parent ~= nil and self.Parent.Name == "Requests"
 	end, ...)
 	return ok and held == true
 end
@@ -8191,15 +8191,18 @@ local CATALOG={
  ['126361551838373']={Label="rogue_heavy",Windup=.415,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.035},
  ['91251993764618'] ={Label="frigid_heavy",Windup=.397,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
  ['94995897099989'] ={Label="right_kick_heavy",Windup=.405,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
+ ['70995785687109'] ={Label="left_kick_heavy",Windup=.395,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040},
+ ['74235292377889'] ={Label="uptilt_heavy",Windup=.399,BaseSpeed=1,Heavy=true,AnyFacing=true,DefaultHeavyLead=.040,SkillWindup=.133,SkillSpeedMin=1.35},
  -- Frigid Style combo (live-verified PvP SP-133/134: Frigid 1-4 @ 1.15x, Frigid 5 = 291ms @ 1.0x n=5)
  ['86285655785088'] ={Label="frigid_1",Windup=.133,BaseSpeed=1.15,Fast=true},
  ['118066576136558']={Label="frigid_2",Windup=.152,BaseSpeed=1.15},
  ['95688803360278'] ={Label="frigid_3",Windup=.135,BaseSpeed=1.15,Fast=true},
  ['105536569256086']={Label="frigid_4",Windup=.097,BaseSpeed=1.15,Fast=true},
  ['139018754577690']={Label="frigid_5",Windup=.291,BaseSpeed=1},
- -- Shared Aerial M1 & Skills (live-verified SP-133)
- ['93988426833082'] ={Label="aerial_m1",Windup=.397,BaseSpeed=1},
+ -- Shared Aerial M1 & Skills (live-verified SP-133/135)
+ ['93988426833082'] ={Label="aerial_m1",Windup=.400,BaseSpeed=1,Lunge=true,AnyFacing=true},
  ['98676187539693'] ={Label="vital_hit",Windup=.248,BaseSpeed=1,Skill=true,AnyFacing=true},
+ ['100057940691817']={Label="rusher_skill",Windup=.255,BaseSpeed=1,Skill=true,Lunge=true,AnyFacing=true},
  -- Warrior Clan Rogue combo (NPC & Player)
  ['78875817992139'] ={Label="rogue_1",Windup=.117,BaseSpeed=1.15,Fast=true},
  ['120572377399879']={Label="rogue_2",Windup=.200,BaseSpeed=1.15},
@@ -8232,12 +8235,12 @@ local CATALOG={
  ['116312003316079']={Label="styleC_3",Windup=.201,BaseSpeed=1.175},
  ['79083230788146'] ={Label="styleC_4",Windup=.134,BaseSpeed=1.175,Fast=true},
  ['111874012490307']={Label="styleC_5",Windup=.334,BaseSpeed=1.175},
- -- Style D (NPC & Player)
+ -- Style D (NPC & Player; SP-135 tuned from PvP HitOut measurements)
  ['80038210953396'] ={Label="styleD_1",Windup=.251,BaseSpeed=1.2},
- ['99203841295550'] ={Label="styleD_2",Windup=.183,BaseSpeed=1.2},
- ['111392139942881']={Label="styleD_3",Windup=.100,BaseSpeed=1.2,Fast=true},
- ['120956971139764']={Label="styleD_4",Windup=.085,BaseSpeed=1.2,Fast=true},
- ['121955051073038']={Label="styleD_5",Windup=.259,BaseSpeed=1.2},
+ ['99203841295550'] ={Label="styleD_2",Windup=.181,BaseSpeed=1.2},
+ ['111392139942881']={Label="styleD_3",Windup=.104,BaseSpeed=1.2,Fast=true},
+ ['120956971139764']={Label="styleD_4",Windup=.089,BaseSpeed=1.2,Fast=true},
+ ['121955051073038']={Label="styleD_5",Windup=.265,BaseSpeed=1.2},
  -- Style E (mined from 127 logs, SP-123: 60-100% HitOut rate, speed 1.175)
  ['83185442366893'] ={Label="styleE_1",Windup=.358,BaseSpeed=1.175},
  ['78554310267937'] ={Label="styleE_2",Windup=.366,BaseSpeed=1.175},
@@ -8249,11 +8252,9 @@ local CATALOG={
  ['133178435557885']={Label="styleF_2",Windup=.298,BaseSpeed=1.25},
  ['114099602325712']={Label="styleF_3",Windup=.283,BaseSpeed=1.25},
  ['132282373953816']={Label="styleF_4",Windup=.274,BaseSpeed=1.25},
- -- Fast unmapped attack mined from 127 logs (SP-123: 67% Blunt rate)
- ['108073515865533']={Label="fast_atk_1",Windup=.220,BaseSpeed=2.0},
 }
 
--- Verified non-attack animations (idles, runs, falls, hit reactions, ambient). Never auto-learned or universally parried.
+-- Verified non-attack animations (idles, runs, falls, hit reactions, impact-only downslam, ambient). Never auto-learned or universally parried.
 local NON_ATTACK_IDS={
  ['180435571']=true,['180435792']=true,['180436334']=true,['180436148']=true,['180426354']=true,['125750702']=true,
  ['12034165582']=true,['15261892348']=true,['11138955942']=true,['122608582490382']=true,
@@ -8263,6 +8264,7 @@ local NON_ATTACK_IDS={
  ['86878004337726']=true,['111852511691817']=true,['76617638083368']=true,['92547490602473']=true,
  ['18712501965']=true,['88670347816269']=true,
  ['18247765907']=true,['86003584222661']=true,['105761232548151']=true,['81750611203227']=true,
+ ['108073515865533']=true,
 }
 -- Auto-discovered animations from ReplicatedStorage (gated by actorHasAttackMarker + length 0.20..1.80 + 2-whiff auto-ignore).
 local DISCOVERED={}
@@ -8347,7 +8349,7 @@ end
 -- Timing constants (derived from 1,098 clean presses across 127 logs, minus Input.lua's 16.5 ms task.wait() lag).
 local TARGET_NET_LEAD=.070       -- dead-center of 86-90% counter plateau (real net lead 40..120 ms)
 local MIN_PARRY_MARGIN=.008      -- skip only mathematically unreachable hits (< 8 ms net margin)
-local LIGHT_ATTACK_MIN_MARGIN=.055 -- SP-134: only defer through own LightAttack while >= 55 ms margin remains (avoids <40 ms Block cliff)
+local LIGHT_ATTACK_MIN_MARGIN=.062 -- SP-135: only defer through own LightAttack while >= 62 ms margin remains (avoids <50 ms Block cliff at 105+ ms ping)
 local POST_COUNTER_LOCKOUT=1.25  -- SP-060/063: 0.5 s counter notice enforces ~1.25 s real lockout
 
 local enabled,closed=false,false
@@ -8526,10 +8528,10 @@ end
 local function report(reason)
  if not session then return nil end
  local catalogCount=0;for _ in pairs(CATALOG) do catalogCount+=1 end
- return "SPARKLING AUTO PARRY DIAGNOSTICS v8.3 // UNIFIED v19.3\n"
+ return "SPARKLING AUTO PARRY DIAGNOSTICS v8.4 // UNIFIED v19.4\n"
   .."session="..session.Id.." place="..game.PlaceId.." universe="..game.GameId.." unix="..session.Unix.." localClock="..session.Started
   .."\nHISTORY="..session.Path
-  .."\nConfig: mode=unified_v19.3 scope=identical_npc_and_player catalogSize="..catalogCount
+  .."\nConfig: mode=unified_v19.4 scope=identical_npc_and_player catalogSize="..catalogCount
   .." range="..settings.Range.." watchRange="..math.max(34,settings.Range+12)
   .." pvp="..tostring(settings.PvP).." pve="..tostring(settings.PvE)
   .." instantDefend="..tostring(settings.InstantDefend).." parryAnyHit="..tostring(settings.ParryAnyHit)
@@ -8805,7 +8807,6 @@ local function executeCue(cue,now)
  local offScreen=settings.SkipOffScreen and not onScreen(cue.Model)
  local reason=not allowed and targetReason
   or now>cue.Expires and "expired"
-  or held and "already_held"
   or manualF and "f_already_down"
   or (not cue.Heavy and not cue.Track.IsPlaying) and "track_stopped"
   or seen[cue.Track]~=cue.SeenAt and "track_reused"
@@ -8816,7 +8817,7 @@ local function executeCue(cue,now)
   cue.RangeChecks+=1
   if now>cue.RangeUntil then reason="range_wait_expired"
   elseif not valid then
-   local near=geometryReason=="out_of_range" and threat(cue.Model,cue.Range+4,cue.AnyFacing)
+   local near=geometryReason=="out_of_range" and threat(cue.Model,cue.Range+(cue.RangeMargin or 4),cue.AnyFacing)
    if near and now<cue.RangeUntil then
     cue.At=now;return "defer"
    end
@@ -8828,6 +8829,20 @@ local function executeCue(cue,now)
   end
  end
  reason=reason or (not valid and geometryReason)
+
+ -- SP-135: If Defend is ALREADY held (e.g. enemy Z-Vanished/feinted into an immediate follow-up), extend the active
+ -- hold through the follow-up's expected impact instead of dropping guard 5-15 ms early via already_held!
+ if not reason and held then
+  local impactAt=cue.SeenAt+(cue.Windup or .18)
+  local targetRelease=math.min(heldAt+.36,math.max(releaseAt,impactAt+.02))
+  if targetRelease>releaseAt+.005 then
+   local addedMs=math.floor((targetRelease-releaseAt)*1000+.5)
+   releaseAt=targetRelease
+   log("HOLD_EXTENDED","addedMs="..addedMs.." totalHoldMs="..math.floor((releaseAt-heldAt)*1000+.5).." label="..tostring(cue.Label).." "..detail)
+   return "done"
+  end
+  reason="already_held"
+ end
 
  -- Recompute windup if track.Speed changed after AnimationPlayed (wait 30 ms before scaling down so frame-0 AdjustSpeed can replicate!).
  if cue.BaseWindup and cue.Track and type(cue.Track.Speed)=="number" and cue.Track.Speed==cue.Track.Speed and cue.Track.Speed>.35 then
@@ -8944,17 +8959,28 @@ local function observe(model,track)
  local cat=CATALOG[id]
  local disc=not cat and DISCOVERED[id] or nil
  local universal=false
- local windup,baseWindup,baseSpd,isHeavy,anyFacing,label
+ local windup,baseWindup,baseSpd,isHeavy,anyFacing,label,isLunge
  if cat then
-  baseWindup=cat.Windup;baseSpd=cat.BaseSpeed or 1
-  -- SP-134: Roblox replicates AdjustSpeed 1 frame after AnimationPlayed; at frame 0 (phase<=0.02, spd==1), assume BaseSpeed so windup isn't inflated +15%.
-  local assumedSpd=(baseSpd>1.02 and phase<=.02 and math.abs(spd-1)<.02) and baseSpd or spd
-  local effSpd=math.clamp(assumedSpd,.35,3.0)
-  windup=baseWindup*(baseSpd/effSpd)
-  if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/effSpd) end
-  isHeavy=cat.Heavy==true
-  anyFacing=cat.AnyFacing==true or isHeavy
-  label=cat.Label
+  -- SP-135: Skip 0-ms clash-barrage replays (speed >= 1.95 on non-Skill M1s like Style D clash frames).
+  if not cat.Skill and not cat.SkillWindup and spd>=1.95 then skip("clash_barrage","stage=observe "..detail);return end
+  -- SP-135: Dual-use animations (e.g. 74235292377889: Uptilt Heavy 399ms @ 1.0x vs King's Hammer skill 133ms @ 1.5x/SkillFire).
+  local skillOverride=cat.SkillWindup and ((actorSkillFlash[actId] and now-actorSkillFlash[actId]<=.06) or (cat.SkillSpeedMin and spd>=cat.SkillSpeedMin))
+  if skillOverride then
+   baseWindup=cat.SkillWindup;baseSpd=spd;windup=cat.SkillWindup
+   if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/math.clamp(spd,.35,3.0)) end
+   isHeavy=false;anyFacing=true;isLunge=cat.Lunge==true;label=cat.Label.."_skill"
+  else
+   baseWindup=cat.Windup;baseSpd=cat.BaseSpeed or 1
+   -- SP-134: Roblox replicates AdjustSpeed 1 frame after AnimationPlayed; at frame 0 (phase<=0.02, spd==1), assume BaseSpeed so windup isn't inflated +15%.
+   local assumedSpd=(baseSpd>1.02 and phase<=.02 and math.abs(spd-1)<.02) and baseSpd or spd
+   local effSpd=math.clamp(assumedSpd,.35,3.0)
+   windup=baseWindup*(baseSpd/effSpd)
+   if phase>0 and phase<.45 then windup=math.max(.02,windup-phase/effSpd) end
+   isHeavy=cat.Heavy==true
+   anyFacing=cat.AnyFacing==true or isHeavy
+   isLunge=cat.Lunge==true
+   label=cat.Label
+  end
  elseif settings.ParryAnyHit and not sessionIgnored[id] then
   -- Universal / Discovered fallback: requires active combat marker on attacker + non-looped + attack-length 0.20..1.80s!
   local lng=type(track.Length)=="number" and track.Length==track.Length and track.Length or 0
@@ -9008,9 +9034,11 @@ local function observe(model,track)
  local range=settings.Range
  local valid,reason,geometry=threat(model,range,anyFacing)
  local rangeWait=false
+ local rangeMargin=(isLunge or windup>=.30) and 12 or 4
+ local rangeWindow=(isLunge or windup>=.30) and math.min(.28,math.max(.12,delay+.04)) or .08
  if not valid and reason=="out_of_range" then
   if phase>=0 and phase<=.08 and spd>0 and track.IsPlaying then
-   if threat(model,range+4,anyFacing) then rangeWait=true end
+   if threat(model,range+rangeMargin,anyFacing) then rangeWait=true end
   end
  end
  if not valid and not rangeWait then skip(reason,"stage=observe "..detail.." "..geometry);return end
@@ -9026,18 +9054,18 @@ local function observe(model,track)
   Model=model,Track=track,Id=id,Serial=serial,Label=label,Windup=windup,BaseWindup=baseWindup,BaseSpeed=baseSpd,LastSpeed=math.clamp((cat and baseSpd>1.02 and phase<=.02 and math.abs(spd-1)<.02) and baseSpd or spd,.35,3.0),
   At=rangeWait and now or now+delay,DueAt=now+delay,SeenAt=now,
   Expires=now+math.max(.28,delay+.12,isHeavy and .48 or 0),
-  Deferrals=0,RangeUntil=rangeWait and now+.08 or nil,RangeChecks=0,
+  Deferrals=0,RangeUntil=rangeWait and now+rangeWindow or nil,RangeMargin=rangeMargin,RangeChecks=0,
   Range=range,Heavy=isHeavy,AnyFacing=anyFacing,Universal=universal,
  }
  log("CUE_QUEUED",detail.." delayMs="..math.floor(delay*1000+.5).." "..geometry)
 
- -- Hold outgoing M1/AerialM1 clicks until 150 ms after our scheduled parry press.
+ -- Hold outgoing M1/M2/AerialM1/Rush clicks until 150 ms after our scheduled parry press.
  if settings.HoldClicks and controller.SparklingHoldClicks then
   local untilAt=now+delay+.15
   if untilAt>clickHoldUntil then clickHoldUntil,clickHoldCue=untilAt,serial;controller.SparklingHoldClicks(untilAt) end
  end
  if rangeWait then
-  log("RANGE_WAIT","windowMs=80 marginStuds=4 stepMs=frame "..detail.." "..geometry)
+  log("RANGE_WAIT","windowMs="..math.floor(rangeWindow*1000+.5).." marginStuds="..rangeMargin.." stepMs=frame "..detail.." "..geometry)
   table.insert(pending,cue)
   return
  end
@@ -9117,9 +9145,14 @@ local function stateSample(trigger,detail)
  for _,pair in ipairs({{"character",ownCharacter},{"humanoid",hum},{"player",player}}) do
   for key,value in pairs(pair[2]:GetAttributes()) do if relevant(key) then current[pair[1].."@"..key]=sample(value) end end
  end
+ local tags={}
  for _,child in ipairs(ownCharacter:GetChildren()) do
-  if child:IsA("ValueBase") and relevant(child.Name) then current["character."..child.Name]=sample(child.Value) end
+  if child:IsA("ValueBase") and relevant(child.Name) then current["character."..child.Name]=sample(child.Value)
+  elseif child.Name=="LightAttack" or child.Name=="NoAttack" or child.Name=="Stun" or child.Name=="Action" or child.Name=="Heavy" or child.Name=="UsingSkill" or child.Name=="InSkill" or child.Name=="Block" or child.Name=="NoBlock" or child.Name=="Wrath" or child.Name=="HyperArmor" or child.Name=="GalacticForce" or child.Name=="Knocked" or child.Name=="Grabbed" then
+   table.insert(tags,child.Name)
+  end
  end
+ if #tags>0 then table.sort(tags);current["character.StatusTags"]=table.concat(tags,",") end
  if trigger then
   local keys={};for key in pairs(current) do table.insert(keys,key) end;table.sort(keys)
   log("STATE_CONTEXT","trigger="..trigger.." "..(detail or "").." lastDamageAge="..(lastDamageAt and string.format("%.4f",os.clock()-lastDamageAt) or "unknown").." fields="..math.min(#keys,64).." omitted="..math.max(0,#keys-64))
@@ -9381,7 +9414,7 @@ local function update(dt)
  local livePing=currentPing()
  local pingSkips=session and session.Skips and (session.Skips.ping_too_high or 0) or 0
  local pingTag=livePing and (livePing>=150 and string.format("Ping: %dms [HIGH · %d skipped]",math.floor(livePing+.5),pingSkips) or string.format("Ping: %dms",math.floor(livePing+.5))) or "Ping: --"
- status.Text=string.format("AUTO PARRY v19.3 UNIFIED · %s · %s\n%d attempts · %d counters · %d opp parries",
+ status.Text=string.format("AUTO PARRY v19.4 UNIFIED · %s · %s\n%d attempts · %d counters · %d opp parries",
   settings.InstantDefend and "Instant Defend" or "Key F",pingTag,attempts,observedCounters,session.PossibleParried)
 end
 controller.Connect(run.Heartbeat,function(dt)

@@ -3475,3 +3475,39 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader and run a low-ping (`< 100 ms`) PvP + PvE session to verify `rogue_1`, `frigid_1..5`, and lunging openers stay above `40 ms` netLead.
+
+
+## SP-135 — Auto Parry v19.4: live v19.3 PvP + PvE log review (7 sessions) + HoldClicks Rush, Z-Vanish hold extension, Uptilt/King's Hammer split, Rusher/Lunge RANGE_WAIT & Downslam filter (2026-11-29)
+
+**User:** "new ap test" + "dont ignore the player ones" — reviewed all 7 newest sessions (`1795986787`–`1795989026`, including all 4 player PvP logs vs `fluffunicorn2020`, `Elibro5624`, and `CrookedLollypop76`, plus Shadow & `AlienBandit5` PvE logs).
+
+**Evidence (Verified from 7 live sessions):**
+- **Player PvP wins verified:**
+  - `1795986787` (PvP vs `fluffunicorn2020`, 81 ms): **4/4 Counters (100%)**.
+  - `1795988665` (PvP vs `Elibro5624`, 108 ms): **4/5 Counters (80%)**; the single Blunt (`att=3`) fired `Defend(true)` while the user was locked in their own `MouseButton2` heavy (`Fill=0.15` 200 ms earlier).
+  - `1795988786` (PvP vs `CrookedLollypop76` Style D, 106 ms): live v19.2/v19.3 auto-learner learned `rs_LeftKick` (`70995785687109`, `394 ms`) and `rs_Uptilt` (`74235292377889`, `399 ms`) and immediately scored **2/2 Perfect Counters** on Uptilt and **4/4 Counters** on `styleD_5`.
+- **Six Player PvP failure causes identified in `1795986787` / `1795988665` / `1795988786`:**
+  1. **`HoldClicks` did not hold `"Rush"` (`Z`):** In `1795988786`, pressing `Rush` 35–46 ms after an incoming cue (`t=150.304`, `t=150.682`, `t=103.615`) animation-locked the player and caused `Defend(true)` to be ignored by the server (`att=25`, `att=26`, `att=19` Blunts).
+  2. **`already_held` dropped guard 7.7 ms before a Z-Vanish follow-up (`t=97.270`, `att=16 -> cue=510`):** When `CrookedLollypop76` Z-Vanished out of `styleD_1` into `styleD_2` while `Defend` was 7.7 ms from releasing, `executeCue` skipped `cue=510` as `already_held` and released `Defend(false)` right before `styleD_2` landed.
+  3. **Dual-use `74235292377889` (`Uptilt` vs `King's Hammer!`):** At `speed=1.0` (`Uptilt` heavy M2) it hits at `399 ms` (2/2 Perfect Counters), but at `speed=1.5` with `SkillFire` (`King's Hammer!`, `t=51.044`) it hits at `133 ms` — dividing `401 / 1.5 = 267 ms` pressed 45 ms too late (`att=10` Blunt).
+  4. **`100057940691817` (`rs_Rusher` / `Power Blitz!`) & `93988426833082` (`aerial_m1` `400 ms` lunge):** Both closed >14 studs during windup; `aerial_m1` skipped `out_of_range` / `range_wait_expired` (`t=0.4028 -> 0.803 Blunt`) because `RANGE_WAIT` only checked `+4` studs for `80 ms`, and `rs_Rusher` skipped as `discovered_no_attack_marker` (`t=85.669`, `1795986787` `t=17.201`) or fired too early as a generic trial (`t=103.552`).
+  5. **`108073515865533` (`fast_atk_1`) is an impact-only `Downslam` animation (`0.1–0.3 ms` to Blunt in 8/10 samples):** caused pure WHIFFs (`att=2`, `att=13`) after hits had already landed.
+  6. **Style D & `LIGHT_ATTACK_MIN_MARGIN`:** Verified Style D HitOut medians (`styleD_2=181 ms`, `styleD_3=104 ms`, `styleD_4=89 ms`, `styleD_5=265 ms`; at `106 ms` ping `styleD_3`/`styleD_4` are genuinely `< RTT` so `ping_too_high` was mathematically accurate), clash-barrage frames play Style D anims at `speed=2.000` (`0 ms` to Blunt, `t=26.6..27.2`), and `att=8` deferred `own_light_attack` down to `52 ms` (`BlockEffect`).
+- **PvE `1795987943` (`AlienBandit5`) root cause confirmed:** `1795987285` (Shadow PvE, 62 ms) went **5 Counters / 1 Block / 0 Blunts (100% defended)**. In `1795987943`, every Blunt streak occurred strictly during the ~16 s window immediately after the user cast `Galactic Force!` (`74.70 -> 91.05`, `103.50 -> 120.41`), during which the server ignored `Defend(true)` completely (zero `PBlock`/`Outline`/`BlockEffect`) and immediately resumed parrying once the buff expired (`att=23`, `att=24`, `att=39`, `att=41` Counters at identical `145–156 ms` timing).
+
+**Implemented / compile-only — Auto Parry v19.4 (diagnostics v8.4):**
+- **`holdClick` now holds `"Rush"`** alongside `"MouseButton1"`, `"AerialM1"`, and `"MouseButton2"` while a parry cue is armed.
+- **`already_held` hold-extension (`HOLD_EXTENDED`):** When a follow-up cue arrives while `Defend` is already held (e.g. post-Z-Vanish), extends `releaseAt` up to `math.min(heldAt + 0.36, impactAt + 0.02)` instead of dropping guard early.
+- **Catalog promotions & fixes:**
+  - Added `left_kick_heavy` (`70995785687109`, `0.395 s`, `Heavy=true`).
+  - Added `uptilt_heavy` (`74235292377889`, `0.399 s`, `Heavy=true`, with `SkillWindup=0.133` when `SkillFire` or `speed >= 1.35` for `King's Hammer!`).
+  - Added `rusher_skill` (`100057940691817`, `0.255 s`, `Skill=true`, `Lunge=true`, `AnyFacing=true`).
+  - Updated `aerial_m1` (`93988426833082`, `0.400 s`, `Lunge=true`, `AnyFacing=true`).
+  - Tuned Style D (`styleD_2=0.181`, `styleD_3=0.104`, `styleD_4=0.089`, `styleD_5=0.265`) and skipped `speed >= 1.95` non-skill `clash_barrage` replays.
+  - Removed impact-only Downslam `108073515865533` from `CATALOG` and added it to `NON_ATTACK_IDS`.
+- **Wider lunge `RANGE_WAIT`:** Attacks with `Lunge=true` or `windup >= 0.30 s` now watch up to `range + 12` studs for up to `280 ms` (per-frame) so lunging `aerial_m1` / `Power Blitz!` / heavies are caught when they close distance.
+- **Raised `LIGHT_ATTACK_MIN_MARGIN` `55 ms` → `62 ms`** and added `character.StatusTags` logging in `stateSample` to expose server-side self-lockouts (like `GalacticForce`, `Wrath`, `NoBlock`, `Stun`) in future logs.
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
+
+**Next step:** re-execute the loader and run another PvP session (ideally on a `< 100 ms` ping server) to verify Rush click-hold, Z-Vanish hold extension, `King's Hammer!` vs `Uptilt`, `aerial_m1`/`Power Blitz!` lunge waits, and zero Downslam whiffs.

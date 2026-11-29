@@ -3315,3 +3315,15 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** documentation-only update from live-verified probe; no code changes in this commit.
 
 **Next step:** ask whether the user wants to refine **NPC Kill Aura** into a max-DPS combat aura (removing the probe / useless 60 CPS spam, adding optional skill-slot weaving between M1 combos) or focus next on live **Auto Parry v19.1** PvE/PvP tuning.
+
+## SP-127 — Removed experimental NPC Kill Aura section after SP-126 negative probe (2026-11-29)
+
+**User:** "eh no point" / "go ahead" (remove experimental NPC Kill Aura section after SP-126 confirmed server-enforced M1 cooldown and server-locked NPC network ownership).
+
+**Changed:**
+- Removed the experimental `NPC Kill Aura (Rapid M1)` module and probe UI from the Combat tab in public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`.
+- Retained `controller.SparklingParryHoldUntil()` on Auto Parry v19.1 and all SP-123/SP-124 changes (Private GitHub Log Sync + Auto Parry v19.1 Unified).
+
+**Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup `AnomalyPrivate.lua.bak_20261129_013716`, SHA-256 verified).
+
+**Next step:** run a live PvE/PvP fight on **Auto Parry v19.1** and inspect the synced v8.1 log in `Xostrath/anomalys-hub-logs`.

@@ -3511,3 +3511,52 @@ All selected Thug5 and recorded no target health changes. The first ends at 87.1
 **Checks:** **compile only** (`luau-compile.exe --binary` exited 0 on both public `AnomalysHub.lua` and local Volt `AnomalyPrivate.lua`; `AUTOCHECK=0`, `PATS=0` in public build; private backup and SHA-256 verified). **Untested live.**
 
 **Next step:** re-execute the loader and run another PvP session (ideally on a `< 100 ms` ping server) to verify Rush click-hold, Z-Vanish hold extension, `King's Hammer!` vs `Uptilt`, `aerial_m1`/`Power Blitz!` lunge waits, and zero Downslam whiffs.
+
+
+## SP-136 — Game info from the public Trello: Kaioken, The One, Legendary (2026-12-13, Claude)
+
+**Context:** game-knowledge research, not a hub feature. The official Trello (`trello.com/b/ruce1V2a`) is public again; its board JSON was read on 2026-12-13. Edit history comes from the board's last 1,000 actions, which reach back to 2026-10-31 only. Dates below are UTC.
+
+**Observed (Trello) — Kaioken** (Side Forms card, last edited 2026-10-31). Taught by King Kai on Heaven ("I would like to train with you"; he also teaches Spirit Bomb). Requirements:
+
+| Requirement | Note |
+| --- | --- |
+| Meditation Type | your first talent card (Sparring / Battle / Meditation) |
+| 5K PL | |
+| More than 1 Stat Point | wording is ambiguous; probably 2+ unspent points (Hypothesis) |
+| 10 Gravity Mastery | Special Realms gravity chamber: `L` spawns a Shadow to fight for BP and gravity mastery |
+| 50K Combat EXP | Spirit Bomb's 50K is Meditation EXP, a separate requirement |
+| Not Legendary Saiyan | |
+
+Multipliers per level: x1 0.15, x2 0.25, x3 0.5, x4 0.75, x5 1, x6 1.15, x7 1.25, x8 1.5, x9 1.75, x10 2.5. Androids get a weaker Kaioken (no injuries).
+
+**User-confirmed:** the user is Meditation Type with 50K+ CEXP and King Kai still says the body needs more training. Not yet checked: gravity mastery, unspent stat points, an existing side form. **Hypothesis:** a Trello Team member said on Discord that any existing side form (including Potential Unleashed) blocks Kaioken; that rule isn't on the card.
+
+**Observed (Trello) — The One** (Human list; card last edited 2026-12-03):
+
+| Date | Change |
+| --- | --- |
+| 10-31 | True Form BP 1.3x → 1.4x |
+| 11-14 | Requirements filled in. True Form: 70K CEXP + land hits. Undyne: 750K CEXP, 110 Event ELO (was 120), land hits on someone below 25% HP |
+| 11-19 → 11-23 | Buffs rewritten. True Form: "15% DMG" → +2% damage, +2% Ki damage, +0.4% DR once mastered. Undyne: +17.5% / +17.5% / +20% DR → +9% / +9% / +2% DR, plus "can only be knocked by Ki attacks". Undyne stays at 2.15x BP |
+| 12-03 | Passive "Rise And Shine" replaced by Sunshine (damage and resistance peak at noon, fade by sunset), Sunshine Resonance (+5% per hit while the sun is up, 10 stacks, fades out of combat) and Who Decided That? (once per fight, a guard-break or ragdoll hit does nothing) |
+| 12-10 | New God Ki Forms list. Super Mystic (The One): "kill or grip someone"; passive Sun (form power builds while fighting, up to 3x at noon). Normal/Tri-Human Mystic lists 2.25M CEXP + 790 Event Wins, so The One's CEXP/wins requirement may just be missing |
+
+Unchanged: spawns with 2 Latent, Charismatic, 1.1x Potential, locked out of Selflessness State. Humane Will (Shared Human Traits) still doesn't name The One. **User-confirmed:** The One doesn't get Humane Will in game.
+
+**Observed (Trello) — God Ki questline:** Marcarita on Heaven (Supreme Kai's island; say "I am") needs 1.2M CEXP, 500 Event Wins and max Ki (400). Next is Whis, 32,000 m up on Heaven (answers "Meditate" → "Deep Meditation", then defeat the Tamagami boss). Last is Beerus (offer Blessed Pudding, survive a 5-minute 1v1), which grants the Beyond side form. God Ki Path cards (Serenity / Destruction / Synchronization) were added 12-10 and 12-11.
+
+**Observed (Trello) — Legendary Saiyan** (Saiyan list; card last edited 2026-11-26):
+
+- Passives are unchanged since 10-31: Uncontrollable Wrath, Relentless, Legendary Rage, Emotional, Unstable, 2.25 Latent at spawn, 1.15x Potential.
+- 11-14: Legendary Super Saiyan needs 500K CEXP, 100 Event ELO, lots of negative emotion, and getting hit by someone at 10% HP or less. Full Power LSSJ needs 750K CEXP, 200 Event Wins, and getting hit at 90%+ fatigue.
+- 11-24: LSSJ 1.65x → 1.66x BP; +7.5% damage, +4% Ki damage, +1.5% DR; grab cooldown 5 s. FP LSSJ 1.995x → 2x BP; +12.5% / +5% / +1.5% DR; grab cooldown 5 s.
+- 11-24: Legendary's own Super Saiyan section was removed. Legendary uses the shared SSJ line and masters Ikari instead of FSSJ.
+- 12-09: shared SSJ line BP raised. SSJ 1.33x → 1.5x, Grade 2 1.35x → ~1.6x, SSJ2 1.57x → 1.75x, SSJ3 1.81x → 2x.
+- 12-10: Zenkai Burst racial skill added for Saiyans (45 s cooldown, any SSJ form; the move depends on form, race and trait).
+- God Ki: Legendary Super Saiyan God (passive First Armor: first M1 has hyper armor). Requirement was 2.6M CEXP + 465 Event Wins on 12-10; raised 12-12 to 3M CEXP + 1,500 Event Wins, fight while under 20% HP.
+- Can't learn Kaioken. Doesn't get FSSJ.
+
+**Observed (Trello):** the Ikari card is archived (last active 2026-07-28), so the Trello doesn't cover Ikari's ~12-01 rework.
+
+**Next step:** for Kaioken, check gravity mastery, unspent stat points and existing side forms, then talk to King Kai again.

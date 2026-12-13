@@ -8475,6 +8475,195 @@ controller.RegisterCleanup(function()stop("Unloaded.")end)
 
 end)()
 ;(function()
+-- Sparkling Auto Dragon Ball Give v1 (SP-138). Gives the Dragon Balls you hold to the player you pick, one at a time, the way the
+-- game's own Give Item menu does. It only moves balls you already have; it never creates any.
+-- Evidence (Item Transfer Recorder, sparkling_give_1797195383): the ChatPrompts menu's Give Item sends
+-- Requests.CommandMenu:InvokeServer("Run","Give",{target=<player name>,value=<exact tool name>}) and needs the ball in hand. The
+-- server answers with Requests.Notification ("System", text): "Given." (the ball leaves your character), "Equip the item first."
+-- (returns false) or "They can't carry any more of that." (returns true, ball stays: they already have that ball). Ball tools are
+-- "<n> Star Dragon Ball" and "<n> Star Namekian Dragon Ball"; every item carries EventReward=true, so no attribute marks the event
+-- balls the user says can't be given. Any ball the server refuses is skipped (with its reply) and the rest go on.
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" or controller.Profile~="Sparkling" then return end
+local players=game:GetService("Players")
+local rs=game:GetService("ReplicatedStorage")
+local player=players.LocalPlayer
+local ui=controller.UI
+local page=ui.Pages.Auto
+if not page then return end
+
+local PATH="AnomalyHub/universal/sparkling_auto_give_latest.txt"
+local REPLY_WAIT,EQUIP_WAIT,GAP=4,2,1
+local state={Enabled=false,Target=nil,Earth=true,Namek=true,Lines={},Run=0}
+
+local function log(text)
+ if #state.Lines>=800 then table.remove(state.Lines,1)end
+ table.insert(state.Lines,string.format("%.3f %s",os.clock(),text))
+end
+local function save()
+ if type(writefile)~="function" then return end
+ if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+ local body="SPARKLING AUTO DRAGON BALL GIVE v1 // Requests.CommandMenu Run Give, one held ball at a time\nGIVE = request sent, REPLY = the game's"
+  .." notification, GAVE/SKIP = result.\n"..table.concat(state.Lines,"\n")
+ pcall(writefile,PATH,body)
+ if controller.UploadLog then controller.UploadLog(PATH,body,{Force=not state.Enabled,Kind="latest",Throttle=60})end
+end
+local function ballKind(name)
+ if name:match("^%d Star Namekian Dragon Ball$")then return "Namek"end
+ if name:match("^%d Star Dragon Ball$")then return "Earth"end
+ return nil
+end
+local function others()
+ local list={}
+ for _,other in ipairs(players:GetPlayers())do if other~=player then table.insert(list,other)end end
+ table.sort(list,function(a,b)return a.Name:lower()<b.Name:lower()end)
+ return list
+end
+
+local section=ui.Section(page,"Auto Dragon Ball Give",176,true)
+section.Frame.LayoutOrder=-54
+local button,targetButton
+local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,108),Size=UDim2.new(1,-28,0,64),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
+ TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,
+ Text="Pick a player with the arrows, then turn on. Gives every Dragon Ball you hold, one at a time; balls the game refuses (event balls, ones they already have) are skipped."},section.Body)
+local function showTarget()
+ local target=state.Target and players:FindFirstChild(state.Target)
+ if not state.Target then targetButton.Text="Pick a player"
+ elseif target and target:IsA("Player")then targetButton.Text=target.DisplayName.." (@"..target.Name..")"
+ else targetButton.Text=state.Target.." (not in server)"end
+end
+local function cycle(step)
+ if state.Enabled then return end
+ local list=others()
+ if #list==0 then state.Target=nil;showTarget();status.Text="Nobody else is in this server.";return end
+ local index=0
+ for i,other in ipairs(list)do if other.Name==state.Target then index=i end end
+ index=index==0 and (step>0 and 1 or #list) or ((index-1+step)%#list)+1
+ state.Target=list[index].Name;showTarget()
+end
+local function stop(reason)
+ if not state.Enabled then return end
+ state.Enabled=false;state.Run+=1
+ if state.Connection then pcall(function()state.Connection:Disconnect()end);state.Connection=nil end
+ button.Text="Auto Dragon Ball Give: OFF"
+ local skipped={}
+ for name,why in pairs(state.Skip or {})do table.insert(skipped,name.." ("..why..")")end
+ table.sort(skipped)
+ status.Text=string.format("%s Gave %d.%s",reason,state.Gave or 0,#skipped>0 and (" Skipped: "..table.concat(skipped,", ")..".") or "")
+ log("STOP "..reason.." gave="..tostring(state.Gave));save()
+end
+-- Waits up to `limit` seconds for `done()`; false if the run was stopped meanwhile.
+local function waitFor(run,limit,done)
+ local deadline=os.clock()+limit
+ while os.clock()<deadline do
+  if state.Run~=run or not state.Enabled then return false end
+  if done()then return true end
+  task.wait(.05)
+ end
+ return done()
+end
+local function nextBall(character,backpack)
+ local list={}
+ for _,holder in ipairs({character,backpack})do
+  if holder then
+   for _,tool in ipairs(holder:GetChildren())do
+    local kind=tool:IsA("Tool") and ballKind(tool.Name)
+    if kind and state[kind] and not state.Skip[tool.Name]then table.insert(list,tool)end
+   end
+  end
+ end
+ table.sort(list,function(a,b)return a.Name<b.Name end)
+ return list[1]
+end
+local function giveOne(run,remote,target,tool)
+ local character=player.Character
+ local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+ if not humanoid or humanoid.Health<=0 then stop("Your character died.");return end
+ for attempt=1,2 do
+  if tool.Parent~=character then
+   pcall(function()humanoid:EquipTool(tool)end)
+   if not waitFor(run,EQUIP_WAIT,function()return tool.Parent==character end)then
+    if state.Run~=run then return end
+    state.Skip[tool.Name]="couldn't equip";log("SKIP "..tool.Name.." couldn't equip");return
+   end
+  end
+  state.Reply=nil
+  local sentAt=os.clock()
+  log("GIVE "..tool.Name.." -> "..target.Name.." attempt="..attempt)
+  local ok,result=pcall(function()return remote:InvokeServer("Run","Give",{target=target.Name,value=tool.Name})end)
+  if not ok then stop("Give request failed: "..tostring(result):sub(1,120));return end
+  waitFor(run,REPLY_WAIT,function()return (state.Reply and state.ReplyAt>=sentAt) or tool.Parent==nil end)
+  if state.Run~=run then return end
+  local reply=state.Reply and state.ReplyAt>=sentAt and state.Reply or nil
+  log(string.format("REPLY %s result=%s reply=%q left=%s",tool.Name,tostring(result),tostring(reply),tostring(tool.Parent==nil)))
+  if reply=="Given." or (tool.Parent==nil and not reply) then
+   state.Gave+=1;log("GAVE "..tool.Name);return
+  end
+  if reply and reply:lower():find("equip",1,true) and attempt==1 then
+   log("RETRY "..tool.Name.." not in hand")
+  else
+   local why=reply and (reply:lower():find("carry",1,true) and "they already have it" or reply:sub(1,60)) or "no answer"
+   state.Skip[tool.Name]=why;log("SKIP "..tool.Name.." "..why);return
+  end
+ end
+end
+local function toggle()
+ if state.Enabled then stop("Off.");return end
+ local target=state.Target and players:FindFirstChild(state.Target)
+ if not (target and target:IsA("Player"))then status.Text="Pick a player who's in this server first.";return end
+ local requests=rs:FindFirstChild("Requests")
+ local remote=requests and requests:FindFirstChild("CommandMenu")
+ local notice=requests and requests:FindFirstChild("Notification")
+ if not (remote and remote:IsA("RemoteFunction"))then status.Text="The game's give request (Requests.CommandMenu) wasn't found.";return end
+ if not state.Earth and not state.Namek then status.Text="Turn on Earth or Namekian balls.";return end
+ state.Enabled=true;state.Run+=1;state.Gave=0;state.Skip={};state.Lines={}
+ local run=state.Run
+ if notice and notice:IsA("RemoteEvent")then
+  state.Connection=notice.OnClientEvent:Connect(function(kind,text)
+   if kind=="System" and type(text)=="string" then state.Reply=text;state.ReplyAt=os.clock()end
+  end)
+ end
+ button.Text="Auto Dragon Ball Give: ON"
+ log("START target="..target.Name.." earth="..tostring(state.Earth).." namek="..tostring(state.Namek))
+ task.spawn(function()
+  while state.Enabled and state.Run==run do
+   if not target.Parent then stop(target.Name.." left the server.");return end
+   local tool=nextBall(player.Character,player:FindFirstChildOfClass("Backpack"))
+   if not tool then stop("Done.");return end
+   status.Text=string.format("Giving %s to %s... (given %d)",tool.Name,target.DisplayName,state.Gave)
+   giveOne(run,remote,target,tool)
+   if not (state.Enabled and state.Run==run)then return end
+   save()
+   task.wait(GAP)
+  end
+ end)
+end
+button=ui.Checkbox(section.Body,"Auto Dragon Ball Give","Auto Dragon Ball Give: OFF",toggle)
+button.Position=UDim2.fromOffset(14,0)
+local left=ui.Button(section.Body,"<",14,32,34,function()cycle(-1)end)
+targetButton=ui.Button(section.Body,"Pick a player",52,32,100,function()cycle(1)end)
+targetButton.Size=UDim2.new(1,-104,0,34);targetButton.TextTruncate=Enum.TextTruncate.AtEnd
+local right=ui.Button(section.Body,">",0,32,34,function()cycle(1)end)
+right.Position=UDim2.new(1,-48,0,32)
+local kinds={}
+for index,def in ipairs({{"Earth","Earth Dragon Balls"},{"Namek","Namekian Dragon Balls"}})do
+ local key,label=def[1],def[2]
+ local box=ui.Checkbox(section.Body,label,label..": ON",function(self)
+  if state.Enabled then return end
+  state[key]=not state[key];self.Text=label..(state[key] and ": ON" or ": OFF")
+ end)
+ box.Position=UDim2.new((index-1)*.5,14,0,74);box.Size=UDim2.new(.5,-18,0,28)
+ kinds[key]=box
+end
+controller.Connect(players.PlayerRemoving,function(other)
+ if other.Name==state.Target then if state.Enabled then stop(other.Name.." left the server.")end;showTarget()end
+end)
+controller.Connect(player.OnTeleport,function()stop("Teleporting.")end)
+controller.RegisterCleanup(function()stop("Unloaded.")end)
+
+end)()
+;(function()
 -- Combat page v19.3 / diagnostics v8.3 (SP-134):
 -- 1) 100% UNIFIED NPC & Player logic/data: identical catalog, range, ping formula, fast-hit rule, heavy adaptation, facing, LOS and focus.
 --    targetKind ("Player" vs "NPC") ONLY gates PvP vs PvE toggles and logs targetType.

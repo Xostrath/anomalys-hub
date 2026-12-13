@@ -3578,3 +3578,17 @@ Unchanged: spawns with 2 Latent, Charismatic, 1.1x Potential, locked out of Self
 **Validation:** the full hub compiles (Luau 0.750); 20/20 mock checks pass (inventory before/after, event attribute and child dump, equip and transfer moves, own chat logged and others' not, chat commands listed, outgoing hook flushed, incoming and DataUpdated item fields, screen text, Enter key, no callback errors). **Not live-tested.**
 
 **Next step:** the user runs one recorded transfer, ideally with an event ball in the inventory too. From the log: the exact ball tool names, the event-ball marker, whether a script-sent chat command reaches the game (TextChatService path vs a remote) and what confirms a successful give. Then build Auto Dragon Ball Give: pick a player, equip each non-event ball, send `/give`, confirm it left the inventory, stop at the recipient's cap.
+
+**Live recording (2026-12-13, user, 87 s; Recorder v1 worked in game):** the user gave four Namekian balls through the ChatPrompts menu (`]` key → pick player → Give Item → Use), not by typing.
+
+- **Request:** `Requests.CommandMenu:InvokeServer("Run","Give",{target=<player name>, value=<exact tool name>})`. The menu also polls `CommandMenu("List")` every ~2 s. TextChatService has no `/give` command registered; chat wasn't used.
+- **Replies:** `Requests.Notification` `("System", text)`. `"Equip the item first."` returns false (3 times, ball not in hand). `"They can't carry any more of that."` returns true but the ball stays (6-Star Namekian; the recipient already had one). `"Given."` returns true, and the held tool is removed (parent nil) about 0.1 s before the reply, after which the game equips `Combat`.
+- **Inventory:** ball tools are named `<n> Star Dragon Ball` and `<n> Star Namekian Dragon Ball`. 103 tools before, 100 after (3 given). **Every** item has `EventReward=true, Rarity, Type="Items"`, so there's no attribute that marks event Dragon Balls. No event-ball refusal was recorded, so its reply text is unknown.
+
+## SP-138 — Auto Dragon Ball Give v1 (2026-12-13, Claude)
+
+**Built:** Auto → Auto Dragon Ball Give. Pick a player with the arrows (other players in the server, sorted by name), choose Earth and/or Namekian balls, turn on. For each ball you hold (sorted by name) it equips it with `Humanoid:EquipTool`, sends the same `CommandMenu` Run Give request the menu sends, and waits up to 4 s for the game's notification or the tool leaving. `"Given."` (or the tool leaving) counts as given. `"Equip the item first."` re-equips and retries once. Any other reply, including `"They can't carry any more of that."` and whatever an event ball returns, skips every ball with that name and shows the reason. One second between gives. Stops when no balls are left, when the target leaves, on death or teleport. Log: `sparkling_auto_give_latest.txt`. It only moves balls the user holds; nothing is created or granted.
+
+**Validation:** full hub compiles; 21/21 mock checks pass (target picker, refusal without a target, 3 given, already-has and event-style refusals skipped once by name, non-ball items untouched, Earth-only filter, stop when the target leaves). **Not live-tested.**
+
+**Next step:** user runs it on their other account. Check the log for the event-ball reply text and whether `EquipTool` is in hand before the server checks (look for RETRY lines).

@@ -3560,3 +3560,21 @@ Unchanged: spawns with 2 Latent, Charismatic, 1.1x Potential, locked out of Self
 **Observed (Trello):** the Ikari card is archived (last active 2026-07-28), so the Trello doesn't cover Ikari's ~12-01 rework.
 
 **Next step:** for Kaioken, check gravity mastery, unspent stat points and existing side forms, then talk to King Kai again.
+
+## SP-137 — Item Transfer Recorder, groundwork for Auto Dragon Ball Give (2026-12-13, Claude)
+
+**User request:** an Auto Dragon Ball Give that hands the Dragon Balls you already hold to a player you pick, so the `/give` command doesn't have to be typed each time. It only moves existing balls; it never creates or grants any. **User-confirmed:** event Dragon Balls can't be transferred.
+
+**Observed (Trello, Chat Prompts card):** `/give (user) (item name, has to be the exact same name)` with the item in hand. Non-Namekians can carry 2 Dragon Balls (Nov 19 update), so a recipient at the cap probably can't take more (Hypothesis).
+
+**Built:** Recorders → SPARKLING ITEM TRANSFER RECORDER v1 (read-only, sends nothing). Start, give one ball by hand, Stop. Output `sparkling_give_latest.txt` (plus a timestamped copy and Private GitHub Log Sync upload). It records:
+
+- every Backpack and held tool at Start and Stop, with its attributes, children and values, plus item-named data under the player and dragon/ball/star text on screen, to find each ball's exact name and what marks an event ball;
+- tools moving between Backpack, hand and away;
+- TextChatService version, registered chat commands (is `/give` one?), your own sent messages and system replies (other players' chat is not logged);
+- every ReplicatedStorage remote IN, and OUT/RETURN through the shared hooks, queued as plain values in the hook and written outside it (SP-080 rule);
+- clicks and key names with the screen objects under the cursor (typed text isn't read), and new on-screen text.
+
+**Validation:** the full hub compiles (Luau 0.750); 20/20 mock checks pass (inventory before/after, event attribute and child dump, equip and transfer moves, own chat logged and others' not, chat commands listed, outgoing hook flushed, incoming and DataUpdated item fields, screen text, Enter key, no callback errors). **Not live-tested.**
+
+**Next step:** the user runs one recorded transfer, ideally with an event ball in the inventory too. From the log: the exact ball tool names, the event-ball marker, whether a script-sent chat command reaches the game (TextChatService path vs a remote) and what confirms a successful give. Then build Auto Dragon Ball Give: pick a player, equip each non-event ball, send `/give`, confirm it left the inventory, stop at the recipient's cap.

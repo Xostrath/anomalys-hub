@@ -8153,6 +8153,328 @@ controller.RegisterCleanup(function()stop("Unloaded.")end)
 
 end)()
 ;(function()
+-- Sparkling Item Transfer Recorder v1 (SP-137). Read-only capture of giving one item by hand, to prepare an Auto Dragon Ball Give.
+-- Trello (Chat Prompts card): "/give (user) (item name, has to be the exact same name) and have the item in hand". User: event Dragon
+-- Balls can't be transferred, so every tool's attributes and children are dumped to find what marks them. Sends nothing.
+-- Records: your Backpack and held tools at Start and Stop, tools moving in and out, TextChatService commands plus your own and system
+-- chat messages, every ReplicatedStorage remote (IN, and OUT/RETURN through the shared hooks), your clicks/keys with the screen objects
+-- under the cursor, and new on-screen text.
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" or controller.Profile~="Sparkling" then return end
+local players=game:GetService("Players")
+local rs=game:GetService("ReplicatedStorage")
+local input=game:GetService("UserInputService")
+local chat=game:GetService("TextChatService")
+local player=players.LocalPlayer
+local ui=controller.UI
+if not ui.Pages.Recorders then return end
+
+local LATEST="AnomalyHub/universal/sparkling_give_latest.txt"
+local MAX_LINES,MAX_SECONDS=12000,600
+local NOISY={StopDash=true,Effects=true,Cooldown=true,CooldownNT=true}
+local rec={Active=false}
+local card=ui.Card(ui.Pages.Recorders,"SPARKLING ITEM TRANSFER RECORDER","Start, hold a Dragon Ball and give it with /give like you normally do (one transfer), wait a few seconds, then Stop. Sends nothing.",196)
+card.LayoutOrder=5
+local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,66),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
+ TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
+ Text="Ready. Turn Auto Parry off first (it shares the request hooks). Keep an event Dragon Ball in your inventory too if you have one. Output: sparkling_give_latest.txt"},card)
+local button
+
+local function sample(item,depth)
+ depth=depth or 0
+ local kind=typeof(item)
+ if kind=="string" then return string.format("%q",item:sub(1,300))end
+ if kind=="Instance" then return item:GetFullName():sub(1,160)end
+ if kind=="Vector3" then return string.format("(%.1f,%.1f,%.1f)",item.X,item.Y,item.Z)end
+ if kind=="CFrame" then return string.format("CF(%.1f,%.1f,%.1f)",item.X,item.Y,item.Z)end
+ if kind=="table" then
+  if depth>=3 then return "{...}"end
+  local parts,n={},0
+  pcall(function()
+   for key,value in next,item do
+    n+=1;if n>24 then table.insert(parts,"...");break end
+    table.insert(parts,tostring(key):sub(1,40).."="..sample(value,depth+1))
+   end
+  end)
+  return "{"..table.concat(parts,", ").."}"
+ end
+ return tostring(item):sub(1,120)
+end
+local function log(text)
+ if not rec.Active then return end
+ if #rec.Lines>=MAX_LINES then rec.Limited=true;return end
+ table.insert(rec.Lines,string.format("%.3f %s",os.clock()-rec.Started,text))
+end
+-- Outgoing calls are queued as plain values inside the shared hook and written here, outside it (SP-080).
+local function flush()
+ local queue=rec.Queue
+ if not queue or #queue==0 then return end
+ rec.Queue={}
+ for _,entry in ipairs(queue)do
+  log(entry[1].." "..tostring(entry[2]).." call="..tostring(entry[3]).." args="..sample(entry[4])..(entry[5] and (" result="..sample(entry[5])) or ""))
+ end
+end
+local function save()
+ if not rec.Lines then return false end
+ flush()
+ if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+ local text="SPARKLING ITEM TRANSFER RECORDER v1 // READ ONLY\nplace="..game.PlaceId.." universe="..game.GameId
+  .."\nINVENTORY/ITEM = your tools (BACKPACK or HELD) with attributes and children; ADDED/REMOVED = a tool moved (now in = where it went)."
+  .." CHAT = TextChatService commands, your own and system messages. IN = server->you remote. OUT/RETURN = your game's own request and its"
+  .." reply (shared hook). CLICK/KEY = your input with the screen objects under the cursor (typed text is never read). GUI = new on-screen text.\n"
+  ..table.concat(rec.Lines,"\n")..(rec.Limited and "\nLINE LIMIT REACHED" or "")
+ if type(writefile)~="function" then return false end
+ local ok=pcall(writefile,LATEST,text)
+ if rec.Archive then pcall(writefile,rec.Archive,text)end
+ if controller.UploadLog then
+  local final=not rec.Active
+  controller.UploadLog(LATEST,text,{Force=final,Kind="latest",Throttle=60})
+  if final and rec.Archive then controller.UploadLog(rec.Archive,text,{Force=true,Kind="history"})end
+ end
+ return ok
+end
+local function itemWord(name)
+ name=tostring(name):lower()
+ for _,word in ipairs({"dragon","ball","star","item","inv","backpack","tool","give","gift","trade","event","capsule","bag"})do
+  if name:find(word,1,true)then return true end
+ end
+ return false
+end
+local function describe(object)
+ local parts={object.ClassName,string.format("%q",object.Name)}
+ if object:IsA("ValueBase")then table.insert(parts,"value="..sample(object.Value))end
+ if object:IsA("Tool")then
+  table.insert(parts,"tip="..string.format("%q",object.ToolTip:sub(1,80)).." drop="..tostring(object.CanBeDropped).." handle="..tostring(object.RequiresHandle)
+   .." enabled="..tostring(object.Enabled).." texture="..tostring(object.TextureId))
+ end
+ local attributes={}
+ for key,value in pairs(object:GetAttributes())do table.insert(attributes,key.."="..sample(value))end
+ if #attributes>0 then table.sort(attributes);table.insert(parts,"attrs{"..table.concat(attributes,", ").."}")end
+ return table.concat(parts," ")
+end
+local function dumpTool(tool,where)
+ log("ITEM "..where.." "..describe(tool))
+ local base,n=#tool:GetFullName()+2,0
+ for _,child in ipairs(tool:GetDescendants())do
+  if child:IsA("ValueBase") or child:IsA("LuaSourceContainer") or child:IsA("Folder") or child:IsA("Configuration") or next(child:GetAttributes())~=nil then
+   n+=1;if n>40 then log("  ... more children");break end
+   log("  CHILD "..child:GetFullName():sub(base,base+120).." "..describe(child))
+  end
+ end
+end
+local function snapshot(label)
+ local backpack=player:FindFirstChildOfClass("Backpack")
+ local character=player.Character
+ local count=0
+ log("INVENTORY "..label.." begin")
+ for _,holder in ipairs({backpack,character})do
+  if holder then
+   for _,tool in ipairs(holder:GetChildren())do
+    if tool:IsA("BackpackItem")then count+=1;dumpTool(tool,holder==character and "HELD" or "BACKPACK")end
+   end
+  end
+ end
+ log("INVENTORY "..label.." end tools="..count)
+ -- Item data kept on the player outside the Backpack.
+ for key,value in pairs(player:GetAttributes())do if itemWord(key)then log("PLAYERDATA @"..key.." = "..sample(value))end end
+ local n=0
+ for _,root in ipairs(player:GetChildren())do
+  if not (root:IsA("Backpack") or root:IsA("PlayerGui") or root:IsA("PlayerScripts"))then
+   for _,object in ipairs(root:GetDescendants())do
+    if (object:IsA("ValueBase") or object:IsA("Folder")) and (itemWord(object.Name) or itemWord(object.Parent.Name))then
+     n+=1;if n>150 then log("PLAYERDATA limit 150");break end
+     log("PLAYERDATA "..object:GetFullName():sub(1,160).." "..describe(object))
+    end
+   end
+  end
+ end
+ -- Inventory text on screen (dragon ball names, counts).
+ local gui=player:FindFirstChildOfClass("PlayerGui")
+ if gui then
+  n=0
+  for _,object in ipairs(gui:GetDescendants())do
+   if (object:IsA("TextLabel") or object:IsA("TextButton")) and not object:IsDescendantOf(ui.Gui) then
+    local text=object.Text:lower()
+    if text:find("dragon",1,true) or text:find("ball",1,true) or text:find("star",1,true)then
+     n+=1;if n>60 then log("GUI ITEMTEXT limit 60");break end
+     log("GUI ITEMTEXT "..object:GetFullName():sub(1,200).." visible="..tostring(object.Visible).." text="..string.format("%q",object.Text:sub(1,120)))
+    end
+   end
+  end
+ end
+end
+local function stop(reason)
+ if not rec.Active then return end
+ log("STOP "..reason)
+ pcall(snapshot,"AFTER")
+ local lines=#rec.Lines
+ local saved=save()
+ rec.Active=false
+ for _,connection in ipairs(rec.Connections)do pcall(function()connection:Disconnect()end)end
+ if rec.StopHooks then pcall(rec.StopHooks)end
+ status.Text=(saved and "Saved " or "Save failed for ")..lines.." lines to sparkling_give_latest.txt. "..reason
+ button.Text="Start Transfer Recorder"
+end
+local function connect(signal,callback)
+ table.insert(rec.Connections,signal:Connect(function(...)
+  if not rec.Active then return end
+  local ok,err=pcall(callback,...)
+  if not ok then log("CALLBACK_ERROR "..tostring(err):sub(1,200))end
+ end))
+end
+local function watchTool(tool)
+ if rec.Tools[tool] or not tool:IsA("BackpackItem")then return end
+ rec.Tools[tool]=true
+ connect(tool.AttributeChanged,function(key)log("ITEM ATTR "..string.format("%q",tool.Name).."@"..key.." = "..sample(tool:GetAttribute(key)))end)
+end
+local function watchHolder(holder,label)
+ if not holder or rec.Holders[holder]then return end
+ rec.Holders[holder]=true
+ for _,tool in ipairs(holder:GetChildren())do watchTool(tool)end
+ connect(holder.ChildAdded,function(child)
+  if child:IsA("BackpackItem")then watchTool(child);log("ITEM ADDED "..label.." "..describe(child))end
+ end)
+ connect(holder.ChildRemoved,function(child)
+  if child:IsA("BackpackItem")then log("ITEM REMOVED "..label.." "..string.format("%q",child.Name).." now in="..(child.Parent and child.Parent:GetFullName():sub(1,120) or "nil"))end
+ end)
+end
+local function messageInfo(message)
+ local source=message.TextSource
+ return string.format("channel=%s from=%s status=%s text=%q prefix=%q meta=%q",message.TextChannel and message.TextChannel.Name or "?",
+  source and (source.UserId==player.UserId and "you" or "player") or "system",tostring(message.Status),
+  tostring(message.Text):sub(1,200),tostring(message.PrefixText):sub(1,80),tostring(message.Metadata):sub(1,80))
+end
+local function underCursor(x,y)
+ local gui=player:FindFirstChildOfClass("PlayerGui")
+ if not gui then return ""end
+ local names={}
+ local ok,list=pcall(function()return gui:GetGuiObjectsAtPosition(x,y)end)
+ if ok then for index,object in ipairs(list)do if index>4 then break end;table.insert(names,object:GetFullName():sub(1,120))end end
+ return table.concat(names," | ")
+end
+local function watchGui(object)
+ if rec.GuiSeen>=800 or object:IsDescendantOf(ui.Gui) or not (object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("ImageButton"))then return end
+ local text=object:IsA("ImageButton") and "" or object.Text
+ if text=="" and not object:IsA("GuiButton")then return end
+ rec.GuiSeen+=1
+ log("GUI NEW "..object.ClassName.." "..object:GetFullName():sub(1,200).." visible="..tostring(object.Visible).." text="..string.format("%q",text:sub(1,160)))
+ if not object:IsA("ImageButton")then
+  connect(object:GetPropertyChangedSignal("Text"),function()
+   if rec.GuiSeen<1600 then rec.GuiSeen+=1;log("GUI TEXT "..object:GetFullName():sub(1,200).." = "..string.format("%q",object.Text:sub(1,160)))end
+  end)
+ end
+end
+local function start()
+ if rec.Active then stop("Stopped.");return end
+ local stamp=os.time()
+ rec={Active=true,Started=os.clock(),Lines={},Connections={},Queue={},Tools={},Holders={},GuiSeen=0,Noisy={},
+  Archive="AnomalyHub/universal/sparkling_give_"..stamp..".txt"}
+ button.Text="Stop Transfer Recorder"
+ log("START unix="..stamp)
+ pcall(snapshot,"BEFORE")
+ -- Tools moving in and out of your Backpack and hands, across respawns.
+ watchHolder(player:FindFirstChildOfClass("Backpack"),"BACKPACK")
+ watchHolder(player.Character,"HELD")
+ connect(player.ChildAdded,function(child)if child:IsA("Backpack")then log("BACKPACK REPLACED");watchHolder(child,"BACKPACK")end end)
+ connect(player.CharacterAdded,function(character)log("CHARACTER ADDED");watchHolder(character,"HELD")end)
+ -- Chat: registered commands (is /give one?), what you send, and system replies.
+ local ok,version=pcall(function()return chat.ChatVersion end)
+ log("CHAT version="..tostring(ok and version or "?"))
+ for _,object in ipairs(chat:GetDescendants())do
+  if object:IsA("TextChatCommand")then
+   log(string.format("CHAT COMMAND %s primary=%q secondary=%q enabled=%s",object:GetFullName():sub(1,160),object.PrimaryAlias,object.SecondaryAlias,tostring(object.Enabled)))
+   connect(object.Triggered,function(source,text)
+    log(string.format("CHAT TRIGGERED %s by=%s text=%q",object.Name,source and (source.UserId==player.UserId and "you" or "player") or "?",tostring(text):sub(1,200)))
+   end)
+  elseif object:IsA("TextChannel")then log("CHAT CHANNEL "..object:GetFullName():sub(1,160))end
+ end
+ connect(chat.SendingMessage,function(message)log("CHAT SENDING "..messageInfo(message))end)
+ connect(chat.MessageReceived,function(message)
+  local source=message.TextSource
+  if source==nil or source.UserId==player.UserId then log("CHAT RECEIVED "..messageInfo(message))end
+ end)
+ connect(player.Chatted,function(text)log("CHAT CHATTED (legacy) text="..string.format("%q",tostring(text):sub(1,200)))end)
+ -- Incoming: every RemoteEvent in ReplicatedStorage.
+ local count=0
+ for _,object in ipairs(rs:GetDescendants())do
+  if object:IsA("RemoteEvent")then
+   count+=1
+   local path=object:GetFullName()
+   connect(object.OnClientEvent,function(...)
+    if NOISY[object.Name]then
+     local now=os.clock()
+     if now<(rec.Noisy[object] or 0) then return end
+     rec.Noisy[object]=now+.5
+    end
+    log("IN "..path.." "..sample(table.pack(...)))
+    -- DataUpdated carries the whole profile; the sample above stops at 24 fields, so log item fields separately.
+    local data=...
+    if type(data)=="table" then
+     local parts={}
+     pcall(function()
+      for key,value in next,data do
+       if itemWord(key)then table.insert(parts,tostring(key).."="..sample(value))end
+      end
+     end)
+     if #parts>0 then log("VALUE DATA "..object.Name.." "..table.concat(parts," "))end
+    end
+   end)
+  end
+ end
+ log("COVERAGE incoming RemoteEvents="..count)
+ -- Outgoing requests and replies, through the hooks the combat recorder owns.
+ if type(controller.BeginSparklingRemoteObservation)=="function"then
+  local targets={}
+  for _,object in ipairs(rs:GetDescendants())do
+   if object:IsA("RemoteEvent") or object:IsA("RemoteFunction")then targets[object]=object:GetFullName()end
+  end
+  local queue=rec
+  local stopHooks,detail=controller.BeginSparklingRemoteObservation(targets,function(remote,direction,args,started,id,result,path)
+   if queue.Active and #queue.Queue<4000 then queue.Queue[#queue.Queue+1]={direction,path,id,args,result}end
+  end)
+  rec.StopHooks=stopHooks
+  log("COVERAGE outgoing: "..tostring(detail))
+  if not stopHooks then status.Text="Outgoing requests not recorded: "..tostring(detail)..". Everything else is."end
+ else log("COVERAGE outgoing: shared hooks unavailable")end
+ -- Your input. Keys are logged by name only; typed text is never read.
+ connect(input.InputBegan,function(object,processed)
+  local kind=object.UserInputType
+  if kind==Enum.UserInputType.MouseButton1 or kind==Enum.UserInputType.MouseButton2 then
+   local p=object.Position
+   log(string.format("CLICK %s processed=%s screen=(%d,%d) gui=[%s]",kind.Name,tostring(processed),p.X,p.Y,underCursor(p.X,p.Y)))
+  elseif kind==Enum.UserInputType.Keyboard then
+   local typing=input:GetFocusedTextBox()~=nil
+   if not typing or object.KeyCode==Enum.KeyCode.Return then log("KEY "..object.KeyCode.Name.." processed="..tostring(processed).." typing="..tostring(typing))end
+  end
+ end)
+ -- New on-screen text and buttons (give confirmations, the chat prompts menu).
+ local gui=player:FindFirstChildOfClass("PlayerGui")
+ if gui then
+  connect(gui.DescendantAdded,watchGui)
+  connect(gui.ChildAdded,function(screen)log("GUI SCREEN_ADDED "..screen.Name.." class="..screen.ClassName)end)
+  connect(gui.ChildRemoved,function(screen)log("GUI SCREEN_REMOVED "..screen.Name.." class="..screen.ClassName)end)
+ end
+ status.Text="Recording. Hold a Dragon Ball, /give it to someone, wait a few seconds, then press Stop (auto-stops after 10 minutes)."
+ task.spawn(function()
+  local started=rec.Started
+  local nextSave=0
+  while rec.Active and rec.Started==started do
+   task.wait(.25)
+   if not (rec.Active and rec.Started==started) then break end
+   flush()
+   if os.clock()>=nextSave then nextSave=os.clock()+5;save()end
+   if os.clock()-started>MAX_SECONDS then stop("Auto-stopped after 10 minutes.")end
+  end
+ end)
+end
+button=ui.Button(card,"Start Transfer Recorder",14,72,180,start,ui.Colors.AccentSoft)
+button.Size=UDim2.new(1,-28,0,34)
+controller.Connect(player.OnTeleport,function()stop("Teleporting.")end)
+controller.RegisterCleanup(function()stop("Unloaded.")end)
+
+end)()
+;(function()
 -- Combat page v19.3 / diagnostics v8.3 (SP-134):
 -- 1) 100% UNIFIED NPC & Player logic/data: identical catalog, range, ping formula, fast-hit rule, heavy adaptation, facing, LOS and focus.
 --    targetKind ("Player" vs "NPC") ONLY gates PvP vs PvE toggles and logs targetType.

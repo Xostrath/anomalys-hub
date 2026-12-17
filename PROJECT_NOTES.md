@@ -38,6 +38,7 @@ The output is `AnomalyHub/universal/remote_fingerprint_<universeId>.txt` inside 
 | HunterXEnter | `9857379797` | `76571518635501` | Existing game adapter; identity also checks known remote paths |
 | BeyondNen | `2174306620` | `78073853031462` | Existing adapter using its remote fingerprint |
 | Sparkling | `10771972206` | Tutorial: `101713836627444`; user-supplied entry link: `120525873606470` | Explicit universe-based identity; passive combat recorder |
+| JumpShowdown | `6275120808` | `18519254033` | Universe-based identity (2026-12-16); Recorders → Animation Catalog only. See [Jump Showdown](docs/games/jump-showdown.md) |
 | Universal | Unrecognized games | Any | Shared utilities and discovery fallback |
 
 The build also includes the legacy Gohan profile. Inspect its existing routing before changing detection precedence.

@@ -9,6 +9,7 @@ Read this index, the target game's note, and the shared [project notes](../../PR
 | Sparkling | [Current findings and handoff](sparkling.md) | Universe routing, main/tutorial distinction, replicated ESP fields, experimental defense, diagnostic logger |
 | Beyond Nen | [Reference inventory](beyond-nen.md) | Passive parry recorder, decision logging, request/result correlation, bounded sampling |
 | Hunter X Enter | [Reference inventory](hunter-x-enter.md) | Shared visual design, recorder controls, passive capture structure |
+| Jump Showdown | [Findings and handoff](jump-showdown.md) | Universe-ID profile, read-only animation catalog scan |
 
 Beyond Nen and Hunter X Enter notes are initial reference inventories, not complete reconstructions of those games' history. Add verified evidence as it becomes available. Use the [template](TEMPLATE.md) for another game; write `unknown / not yet checked` where information is missing.
 

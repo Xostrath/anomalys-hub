@@ -46,6 +46,8 @@ end
 local anomalyProfile=anomalyHasHunterXEnterFingerprint() and 'HunterXEnter' or ((anomalyHasGohanFingerprint() or game.PlaceId==89366025586253) and 'Gohan' or (anomalyHasBeyondNenFingerprint() and 'BeyondNen' or 'Universal'))
 -- Universe identity also covers tutorial-to-main-world teleports.
 if game.GameId == 10771972206 then anomalyProfile = 'Sparkling' end
+-- Jump Showdown (universe 6275120808): profile identity only; features are mapped from recorder captures.
+if game.GameId == 6275120808 then anomalyProfile = 'JumpShowdown' end
 local anomalyEnvironment=(getgenv and getgenv()) or shared
 anomalyEnvironment.__AnomalyDetectedProfile=anomalyProfile
 if anomalyProfile == 'BeyondNen' then
@@ -265,7 +267,7 @@ create("TextLabel", {
 }, sidebar)
 create("TextLabel", {
 	Position = UDim2.fromOffset(44, 34), Size = UDim2.new(1, -48, 0, 14), BackgroundTransparency = 1,
-	Font = Enum.Font.Gotham, Text = env.__AnomalyDetectedProfile == "HunterXEnter" and "HUNTER X ENTER" or (env.__AnomalyDetectedProfile == "Sparkling" and "SPARKLING" or "UNIVERSAL"), TextColor3 = colors.Muted, TextSize = 8,
+	Font = Enum.Font.Gotham, Text = env.__AnomalyDetectedProfile == "HunterXEnter" and "HUNTER X ENTER" or (env.__AnomalyDetectedProfile == "Sparkling" and "SPARKLING" or (env.__AnomalyDetectedProfile == "JumpShowdown" and "JUMP SHOWDOWN" or "UNIVERSAL")), TextColor3 = colors.Muted, TextSize = 8,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, sidebar)
 
@@ -302,7 +304,7 @@ local subtitleLabel = create("TextLabel", {
 }, topBar)
 local profileLabel = create("TextLabel", {
 	AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -76, 0, 20), Size = UDim2.fromOffset(146, 18),
-	BackgroundTransparency = 1, Font = Enum.Font.Gotham, Text = env.__AnomalyDetectedProfile == "HunterXEnter" and "HUNTER X ENTER // v19" or (env.__AnomalyDetectedProfile == "Sparkling" and "SPARKLING // ACTIVE" or "UNIVERSAL // ACTIVE"),
+	BackgroundTransparency = 1, Font = Enum.Font.Gotham, Text = env.__AnomalyDetectedProfile == "HunterXEnter" and "HUNTER X ENTER // v19" or (env.__AnomalyDetectedProfile == "Sparkling" and "SPARKLING // ACTIVE" or (env.__AnomalyDetectedProfile == "JumpShowdown" and "JUMP SHOWDOWN // ACTIVE" or "UNIVERSAL // ACTIVE")),
 	TextColor3 = colors.Accent, TextSize = 9, TextXAlignment = Enum.TextXAlignment.Right,
 }, topBar)
 
@@ -372,7 +374,7 @@ if env.__AnomalyDetectedProfile == "HunterXEnter" or env.__AnomalyDetectedProfil
 
 -- Sparkling: Auto holds training (Auto Meditation); Auto Parry lives on Combat; FightProfile tracks permanent PvP history.
 if env.__AnomalyDetectedProfile == "Sparkling" then makePage("Combat"); makePage("FightProfile"); makePage("Visuals") end
-if env.__AnomalyDetectedProfile == "HunterXEnter" or env.__AnomalyDetectedProfile == "Sparkling" then makePage("Recorders") end
+if env.__AnomalyDetectedProfile == "HunterXEnter" or env.__AnomalyDetectedProfile == "Sparkling" or env.__AnomalyDetectedProfile == "JumpShowdown" then makePage("Recorders") end
 
 local function selectTab(name)
 	if not pages[name] then return end
@@ -8662,6 +8664,134 @@ end)
 controller.Connect(player.OnTeleport,function()stop("Teleporting.")end)
 controller.RegisterCleanup(function()stop("Unloaded.")end)
 
+end)()
+;(function()
+-- Jump Showdown Animation Catalog v1 (JS-001). One read-only scan for every animation the game exposes to your client.
+-- Lists each Animation object (name, path, ID) plus animation-looking IDs kept in attributes and StringValues, grouped by ID.
+-- Plays, loads, fires and requires nothing.
+local env=(getgenv and getgenv()) or shared
+local controller=env.__AnomalyUniversalController
+if type(controller)~="table" or controller.Profile~="JumpShowdown" then return end
+local ui=controller.UI
+if not ui.Pages.Recorders then return end
+
+local LATEST="AnomalyHub/universal/jumpshowdown_anim_catalog_latest.txt"
+local ROOTS={"ReplicatedStorage","ReplicatedFirst","Workspace","Players","StarterPlayer","StarterPack","StarterGui","Lighting","SoundService","Teams"}
+local busy=false
+local card=ui.Card(ui.Pages.Recorders,"JUMP SHOWDOWN ANIMATION CATALOG","One scan of every animation the game exposes to your client: name, folder path and ID. Plays and sends nothing.",170)
+card.LayoutOrder=5
+local status=ui.Create("TextLabel",{Position=UDim2.fromOffset(14,116),Size=UDim2.new(1,-28,0,44),BackgroundTransparency=1,Font=Enum.Font.Gotham,TextSize=10,
+ TextWrapped=true,TextColor3=ui.Colors.Muted,TextXAlignment=Enum.TextXAlignment.Left,
+ Text="Ready. Scan after your character has loaded. Output: jumpshowdown_anim_catalog_latest.txt"},card)
+
+local function idOf(text)
+ text=tostring(text or "")
+ return text:match("rbxassetid://(%d+)") or text:match("[?&][iI][dD]=(%d+)") or text:match("^%s*(%d+)%s*$")
+end
+local function scan()
+ local entries,byId,order={},{},{}
+ local seen,visited,nilCount=0,0,0
+ local function add(id,kind,name,path)
+  if not id then return end
+  seen+=1
+  if not byId[id]then byId[id]={};table.insert(order,id)end
+  table.insert(byId[id],{Kind=kind,Name=name,Path=path})
+ end
+ local function visit(object)
+  visited+=1
+  if visited%3000==0 then task.wait()end
+  local ok,isAnim=pcall(function()return object:IsA("Animation")end)
+  if not ok then return end
+  if isAnim then
+   local id=idOf(object.AnimationId)
+   if id then add(id,"ANIM",object.Name,object:GetFullName())
+   else table.insert(entries,"EMPTY "..object:GetFullName().." id="..string.format("%q",tostring(object.AnimationId)))end
+   return
+  end
+  if object:IsA("StringValue")and tostring(object.Value):find("rbxassetid://",1,true)then
+   add(idOf(object.Value),"STRINGVALUE",object.Name,object:GetFullName())
+  end
+  local okAttrs,attrs=pcall(function()return object:GetAttributes()end)
+  if okAttrs then
+   for key,value in pairs(attrs)do
+    if type(value)=="string"and value:find("rbxassetid://",1,true)and key:lower():find("anim",1,true)then
+     add(idOf(value),"ATTRIBUTE",key,object:GetFullName().."@"..key)
+    end
+   end
+  end
+ end
+ for _,serviceName in ipairs(ROOTS)do
+  local okService,service=pcall(function()return game:GetService(serviceName)end)
+  if okService and service then
+   local okList,list=pcall(function()return service:GetDescendants()end)
+   if okList then for _,object in ipairs(list)do visit(object)end end
+  end
+ end
+ -- Animations the game keeps parented to nil (executor helper; skipped when unavailable).
+ if type(getnilinstances)=="function"then
+  local okNil,list=pcall(getnilinstances)
+  if okNil and type(list)=="table"then
+   for _,object in ipairs(list)do
+    local okA,isAnim=pcall(function()return object:IsA("Animation")end)
+    if okA and isAnim then nilCount+=1;add(idOf(object.AnimationId),"NIL_ANIM",object.Name,"(nil)."..object.Name)end
+   end
+  end
+ end
+ table.sort(order,function(a,b)
+  local pa,pb=byId[a][1].Path,byId[b][1].Path
+  if pa==pb then return a<b end
+  return pa<pb
+ end)
+ local lines={
+  "JUMP SHOWDOWN ANIMATION CATALOG v1 // READ ONLY",
+  "place="..game.PlaceId.." universe="..game.GameId.." time="..os.time(),
+  "ANIM = Animation object. STRINGVALUE/ATTRIBUTE = an animation-looking asset ID stored as data. One block per ID; every place it appears is listed.",
+  "Characters in Workspace include other players' default animations. Nothing was played, loaded or sent.",
+  string.format("unique_ids=%d appearances=%d objects_visited=%d nil_animations=%d",#order,seen,visited,nilCount),
+  "",
+ }
+ for _,id in ipairs(order)do
+  local list=byId[id]
+  local first=list[1]
+  table.insert(lines,string.format("ID %s name=%q kind=%s uses=%d",id,first.Name,first.Kind,#list))
+  for index,entry in ipairs(list)do
+   if index>40 then table.insert(lines,"  ... "..(#list-40).." more");break end
+   table.insert(lines,"  "..entry.Kind.." "..entry.Path)
+  end
+ end
+ if #entries>0 then
+  table.insert(lines,"")
+  table.insert(lines,"ANIMATIONS WITH NO ID ("..#entries..")")
+  for index,text in ipairs(entries)do
+   if index>200 then table.insert(lines,"  ... more");break end
+   table.insert(lines,"  "..text)
+  end
+ end
+ return table.concat(lines,"\n"),#order,seen
+end
+
+ui.Button(card,"Scan Animations",14,72,180,function()
+ if busy then return end
+ busy=true
+ status.Text="Scanning..."
+ task.spawn(function()
+  local ok,text,unique,total=pcall(scan)
+  if not ok then
+   status.Text="Scan failed: "..tostring(text):sub(1,160)
+   busy=false
+   return
+  end
+  local saved=false
+  if type(writefile)=="function"then
+   if type(makefolder)=="function"then pcall(makefolder,"AnomalyHub");pcall(makefolder,"AnomalyHub/universal")end
+   saved=pcall(writefile,LATEST,text)
+   pcall(writefile,"AnomalyHub/universal/jumpshowdown_anim_catalog_"..os.time()..".txt",text)
+  end
+  if controller.UploadLog then controller.UploadLog(LATEST,text,{Force=true,Kind="latest"})end
+  status.Text=string.format("Found %d animation IDs (%d places). %s",unique,total,saved and "Saved to jumpshowdown_anim_catalog_latest.txt" or "Could not save (no file access).")
+  busy=false
+ end)
+end,ui.Colors.AccentSoft)
 end)()
 ;(function()
 -- Combat page v19.3 / diagnostics v8.3 (SP-134):

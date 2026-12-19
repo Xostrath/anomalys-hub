@@ -1,4 +1,17 @@
-# Anomaly's Hub project notes
+# Beyond Verse project notes
+
+## Branding (2026-12-18)
+
+The hub is now called **Beyond Verse** (formerly Anomaly's Hub). The rename covers what players see: the sidebar title and `BV` mark, the window title (`HUB_DISPLAY_NAME`), Unload/Reload buttons, webhook names, console prefixes (`[Beyond Verse]`) and report headers.
+
+These internal names keep the old spelling on purpose, because renaming them would break existing installs:
+
+- File paths under `AnomalyHub/` (saved settings, prefs and captures would be orphaned).
+- `env.__Anomaly*` globals (some hooks persist across a reload; a new key would install a second hook beside the old one).
+- Instance names such as the `AnomalyUniversal` ScreenGui, ESP billboards and the `AnomalyKillCounted`/`AnomalyChestCounted` attributes (reload cleanup and dedupe look them up by name).
+- The repository name, `loader.lua` URLs, `AnomalysHub.lua` and the private `AnomalyPrivate.lua` (existing loaders fetch or read these exact names).
+
+Renaming any of these needs a migration step first (copy the old folder, keep reading the old key once).
 
 **Documentation structure (corrected 2026-11-20): one continuous note per game, shared across all sessions and chats.** Use the game notes linked below for all game-specific findings and handoffs. Do not create session-specific notes. This file holds shared conventions and earlier project history.
 

@@ -1,8 +1,8 @@
-# Beyond Verse project notes
+# BeyondVerse project notes
 
 ## Branding (2026-12-18)
 
-The hub is now called **Beyond Verse** (formerly Anomaly's Hub). The rename covers what players see: the sidebar title and `BV` mark, the window title (`HUB_DISPLAY_NAME`), Unload/Reload buttons, webhook names, console prefixes (`[Beyond Verse]`) and report headers.
+The hub is now called **BeyondVerse** (formerly Anomaly's Hub). The rename covers what players see: the sidebar title and `B` mark, the window title (`HUB_DISPLAY_NAME`), Unload/Reload buttons, webhook names, console prefixes (`[BeyondVerse]`) and report headers.
 
 These internal names keep the old spelling on purpose, because renaming them would break existing installs:
 

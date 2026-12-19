@@ -1,11 +1,11 @@
-# Beyond Verse contributor instructions
+# BeyondVerse contributor instructions
 
-Beyond Verse is the new name of Anomaly's Hub (2026-12-18). See "Branding" in PROJECT_NOTES.md for the internal names that deliberately stay `Anomaly*`.
+BeyondVerse is the new name of Anomaly's Hub (2026-12-18). See "Branding" in PROJECT_NOTES.md for the internal names that deliberately stay `Anomaly*`.
 
 Read [PROJECT_NOTES.md](PROJECT_NOTES.md), the [game-note index](docs/games/README.md), and the target game’s note before editing or adding a game profile.
 
 - Inspect existing UI helpers, capture tools, and adapters before creating replacements.
-- Use the shared Beyond Verse interface. Hunter X Enter is the visual reference; game adapters change content, not the theme.
+- Use the shared BeyondVerse interface. Hunter X Enter is the visual reference; game adapters change content, not the theme.
 - Put activity capture controls in **Recorders**, not General or Auto. The existing **Capture Fingerprint** discovery action remains in Settings.
 - Give supported games an explicit profile identity and sidebar/header labels. Do not leave a supported game branded Universal.
 - Keep the hub outside PlayerGui when an isolated UI root is available; game styling can otherwise overwrite fonts and borders.
